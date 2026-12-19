@@ -498,7 +498,7 @@ class Context(Base):
         self.init_with_roots()
         self.add_plugin("alpha")
         out = self.ctx()
-        self.assertIn("- /alpha:run — build — use when u; avoid when a; personal,work", out)
+        self.assertIn("- /alpha:run — build — use when u; avoid when a; kinds personal,work; cost low", out)
         self.assertNotIn("Han project", out)
 
     def test_kind_filtering_inside_project(self):
@@ -607,7 +607,7 @@ class Fixes(Base):
         code, out, _ = self.run_han("context", "--cwd", str(self.tmp))
         line = [l for l in out.splitlines() if l.startswith("- /a:run")][0]
         self.assertIn("idea,build", line)
-        self.assertTrue(line.endswith("personal,work"), line)
+        self.assertTrue(line.endswith("kinds personal,work; cost high"), line)
         self.assertIn("avoid when", line)
         self.assertLess(len(line), 400)
 

@@ -674,7 +674,8 @@ def build_context(cwd):
         for i, p in enumerate(plugins):
             line = (f"- {clip(str(p.get('command')), 80)} — {','.join(p.get('stages', []))} — "
                     f"use when {clip(str(p.get('use_when', '')), FIELD_LIMIT)}; "
-                    f"avoid when {clip(str(p.get('avoid_when', '')), FIELD_LIMIT)}; {','.join(p.get('kinds', []))}")
+                    f"avoid when {clip(str(p.get('avoid_when', '')), FIELD_LIMIT)}; "
+                    f"kinds {','.join(p.get('kinds', []))}; cost {p.get('cost', 'medium')}")
             if total + len(line) + 1 + reserve > CONTEXT_LIMIT:
                 lines.append(f"… {len(plugins) - i} more")
                 break

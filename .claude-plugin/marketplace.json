@@ -1,0 +1,14 @@
+{
+  "name": "han",
+  "owner": {
+    "name": "gokhandiker"
+  },
+  "description": "Marketplace for the han plugin",
+  "plugins": [
+    {
+      "name": "han",
+      "source": "./",
+      "description": "Workspace for building AI tools: idea, brief, spec, plan, tasks, build and review, with personal/work policies"
+    }
+  ]
+}

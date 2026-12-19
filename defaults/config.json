@@ -1,0 +1,11 @@
+{
+  "language": "en",
+  "roots": [
+    {"id": "personal", "path": "~/projects/personal", "kind": "personal", "description": "Personal projects"},
+    {"id": "work", "path": "~/projects/work", "kind": "work", "description": "Work projects"}
+  ],
+  "policies": {
+    "personal": {"public_remote_allowed": true,  "ai_attribution": false, "git_email": null},
+    "work":     {"public_remote_allowed": false, "ai_attribution": false, "git_email": null}
+  }
+}

@@ -1,6 +1,11 @@
 # Han
 
-*Han* is the Turkish word for a caravanserai: a roadside inn where travellers, traders and craftsmen worked under one roof. Han is a Claude Code plugin that gives you one steady workspace for building AI tools and plugins. An idea becomes a brief, the brief becomes a spec, the spec becomes tasks, and tasks are built and independently reviewed.
+*Han* is the Turkish word for a caravanserai: a roadside inn where travellers, traders and craftsmen worked under one roof. Han is a Claude Code plugin that gives you one steady workspace for building AI tools and plugins: an idea is defined, approved, built in waves by parallel agents and independently reviewed.
+
+Han 0.3 is a small **core** plus **methods** and **modules**:
+- The **core** owns the registry of projects and roots, the phases (`define` → `building` → `done`, plus `parked` and `dropped`), the gates, the build flow, the policies and the session hook. It knows no document format.
+- A **method** decides how a project is *defined*: the interview, the documents, the human approvals. Two methods ship built in: `spec` (the default: brief, spec, plan and tasks, or brief and tasks in its fast lane) and `quick` (one scope file with a goal, acceptance items and tasks). You can add your own method as a module.
+- **Modules** fill other slots of the flow, such as compiling and verifying on a platform.
 
 Han is deliberately small. It ships with no knowledge of any other plugin; you register the ones you want and Han proposes them at the right stage.
 
@@ -15,45 +20,49 @@ For a local checkout, use the folder path instead of `gokhandiker/han`. Requires
 
 ## First run
 
-1. `/han:config` — set the language and your project roots (one for personal projects, one for work projects).
-2. `/han:idea "a rough idea"` — Han interviews you, creates the project and writes the brief.
+1. `/han:config` — set the language, your project roots (one for personal projects, one for work projects) and, if you like, the default method.
+2. `/han:idea "a rough idea"` — Han helps you choose a method, creates the project and follows the method's guide: interview, first documents, first approval.
 
 ## The flow
 
 ```
-idea ──► brief ──gate 1──► spec + plan + tasks ──gate 2──► build ──► done
-                 │
-                 └─ fast lane: brief ──gate 1──► tasks ──► build
+/han:idea ──► define (method-owned stages, human approvals) ──► /han:build ──► done
+/han:spec ─── the rest of the define work, for methods that have more of it
 ```
 
-- **Gate 1: brief approved.** You confirm the brief and its decision (`go`, `park` or `drop`).
-- **Gate 2: spec approved.** You confirm spec and plan. Han checks the documents before each gate.
-- **Fast lane** is for small work done in one sitting: no spec or plan, just brief and tasks.
-- **Build** runs tasks in waves. Independent `[P]` tasks run as parallel `han:builder` agents; then tests, then one `han:reviewer` (read-only), one round of fixes, then documents are updated to match the code and the work is committed.
+- **Define** belongs to the method. In the `spec` method: idea → *brief approved* → *spec approved* (fast lane: idea → *brief approved*, with the tasks written before the approval). In the `quick` method: draft → *approved*, in one step with one document.
+- **Gates.** Before every approval Han does a dry run (`check --to …`): the method lists what is wrong; when only the user's approval is missing, Han asks you, and only your explicit yes lets it run `phase … --approved`. The method writes the approved status itself.
+- **Build** reads the method's report: open tasks run in waves (independent tasks as parallel `han:builder` agents; tasks that touch the same files are never in one wave), then the project's tests, then build modules, then one read-only `han:reviewer` that checks every acceptance item, one round of fixes, the documents are updated through the method and the work is committed under the project's policy. When every task is done and you confirm, the project is `done`.
+
+## Methods
+
+| Method | Lanes | Documents | Use for |
+|---|---|---|---|
+| `spec` (default) | `standard`, `fast` | brief, spec, plan, tasks, decisions under `han/` | Work that deserves a design: requirements with scenarios, a plan, ordered tasks |
+| `quick` | `standard` | `han/scope.md`: goal, acceptance items, tasks, notes | Small work done in one sitting |
+
+Choose at creation: `/han:idea` lists the methods and recommends the default (`default_method` setting); it offers `quick` when the work is clearly small. A project keeps its method for life. A method is a module in the `define` slot, so you can write your own, register it with `/han:modules add <path>` and make it the default; the contract is [docs/define.md](docs/define.md). Built-in methods can be switched off with `/han:modules disable <name>` (a disabled method cannot be chosen for new projects).
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `/han:idea [idea]` | Interview, create the project, write and approve the brief |
-| `/han:spec [project]` | Write spec (what), plan (how) and tasks; approve |
+| `/han:idea [idea]` | Choose method and lane, create the project, follow the method's idea guide to the first approval |
+| `/han:spec [project]` | Follow the method's define guide (for `spec`: spec, plan, tasks and their approval) |
 | `/han:build [project] [T-ids]` | Build open tasks in waves, test, review, commit |
-| `/han:status` | All projects, phases and next steps |
-| `/han:config` | Language, roots, policies |
+| `/han:status` | All projects, phases, stages and next steps |
+| `/han:config` | Language, default method, roots, policies, built-in modules |
 | `/han:plugins [list\|add\|remove]` | Register other plugins Han may propose |
-| `/han:modules [list\|add\|remove\|check]` | Register modules that fill build slots |
+| `/han:modules [list\|add\|remove\|check\|disable\|enable]` | Register modules, switch built-ins off and on |
 
-## Documents and conventions
+## Documents
 
-Every project has `han/brief.md`, `han/spec.md`, `han/plan.md`, `han/tasks.md`, `han/decisions.md` (fast lane: no spec or plan). Templates exist in English and Turkish; the language comes from settings.
+The documents of a project belong to its method and live under `han/`; Han lists them in the project's `CLAUDE.md`. Templates exist in English and Turkish; the language comes from settings when the project is created.
 
-- Line 2 of every document is `Status: draft` or `Status: approved`.
-- The brief's Decision section holds a line `Decision: go`, `park` or `drop`.
-- Requirements are `### R<n> <title>`; each has at least one scenario line `- WHEN … THEN …`.
-- Open items are marked `[QUESTION]`; none may remain when the spec is approved.
-- Tasks are `- [ ] T<n> <text>` (done: `- [x]`). `[P]` after the id marks a parallel task. Requirement references end the line: `(R1, R3)`.
+- `spec`: `brief.md`, `spec.md`, `plan.md`, `tasks.md`, `decisions.md`. Line 2 of every document is `Status: draft` or `Status: approved` (written by the method at the gate, never by hand). Requirements are `### R<n> <title>` with scenarios `- WHEN … THEN …`; open items are `[QUESTION]` and none may remain at approval or build; tasks are `- [ ] T<n> [P] <text> (R1, R3)`.
+- `quick`: `scope.md` with `## Goal`, `## Acceptance` (`- A1: …`), `## Tasks` (`- [ ] T1 [P] … (A1)`) and `## Notes`.
 
-Documents are living: each build round updates spec, plan and tasks to match the code.
+Documents are living: each build round updates them through the method (tasks ticked, decisions recorded), and the `spec` method's build guide also brings the plan and spec text in line with the code that was built (never the `Status:` lines).
 
 ## Connecting other plugins
 
@@ -70,7 +79,7 @@ Han reads the plugin's description, drafts an entry (command, stages, when to us
   "name": "example",
   "command": "/example:run",
   "summary": "What it does, one sentence.",
-  "stages": ["idea", "spec", "build", "release"],
+  "stages": ["define", "build", "release"],
   "use_when": "Concrete trigger.",
   "avoid_when": "When not to use it.",
   "kinds": ["personal", "work"],
@@ -78,11 +87,11 @@ Han reads the plugin's description, drafts an entry (command, stages, when to us
 }
 ```
 
-Han proposes a plugin only when its stage matches the project's phase and its kinds include the project kind, states the command and cost in one line, and runs it only after you agree. The session start hook adds registered plugins to context.
+Han proposes a plugin only when its stage matches the project's phase (`define` covers every step of the define phase, whatever the method) and its kinds include the project kind, states the command and cost in one line, and runs it only after you agree. The session start hook adds registered plugins to context.
 
 ## Modules
 
-Platform-specific steps (compiling for a platform, verifying the result on a device or emulator) are not part of Han's core. They live in **modules**: ordinary Claude Code plugins that ship a `han-module.json` manifest and fill a **slot** of the flow. Today there are two slots with a contract: `build.compile` and `build.verify`; others are reserved. Han knows no module by default and talks to modules only through JSON files.
+Platform-specific steps (compiling for a platform, verifying the result on a device or emulator) are not part of Han's core. They live in **modules**: ordinary Claude Code plugins that ship a `han-module.json` manifest and fill a **slot** of the flow. Three slots have a contract: `define` (methods, above), `build.compile` and `build.verify`; others are reserved. Han knows no module by default and talks to modules only through JSON files.
 
 Register one from a local plugin folder:
 
@@ -96,7 +105,7 @@ Han validates the manifest and shows what the module needs on this machine (a mi
 
 **When a module runs.** Once per build round: in the wave that finishes the last open task, after the tests pass and before the reviewer, `/han:build` runs `build.compile` and then `build.verify` for each project platform, one platform after another (set `parallel_devices` to `true` in settings to run them in parallel). Each run writes its input, output and logs to `han/runs/<time>/<slot>-<platform>/` in the project (git-ignored).
 
-**`fail` versus `blocked`.** `fail` means the project itself failed (the build broke, the app crashed): the report goes back to the builders as the build's one fix round. `blocked` means the environment could not do the check (no device, tool timed out): Han shows the reason and never counts it as a pass; you choose between fixing the environment and rerunning, or recording the skip in `decisions.md`.
+**`fail` versus `blocked`.** `fail` means the project itself failed (the build broke, the app crashed): the report goes back to the builders as the build's one fix round. `blocked` means the environment could not do the check (no device, tool timed out): Han shows the reason and never counts it as a pass; you choose between fixing the environment and rerunning, or recording the skip as a decision.
 
 Module authors: see [docs/modules.md](docs/modules.md) for the manifest and the report formats, and validate sample reports with `han.py contract validate`.
 
@@ -105,6 +114,7 @@ Module authors: see [docs/modules.md](docs/modules.md) for the manifest and the 
 `~/.han/config.json`:
 
 - `language`: `en` or `tr`.
+- `default_method`: the method `/han:idea` recommends and `new` uses by default (`spec` out of the box).
 - `parallel_devices`: `false` by default; `true` runs module steps for several platforms in parallel.
 - `roots`: folders where projects are created, each with a kind (`personal` or `work`).
 - `policies.<kind>`: `public_remote_allowed`, `ai_attribution`, `git_email`.
@@ -119,7 +129,8 @@ Defaults: personal projects may use a public remote, work projects may not. Neit
 
 <root>/<project>/
   CLAUDE.md  README.md
-  han/brief.md  spec.md  plan.md  tasks.md  decisions.md
+  han/…            the method's documents (spec: brief, spec, plan, tasks, decisions; quick: scope)
+  han/runs/        define and module runs (git-ignored)
 ```
 
 This repository holds no personal data: paths, roots and registered plugins live only in the data home.
@@ -146,8 +157,22 @@ The Bash pattern is `*/tools/han.py` and not `*/han/tools/han.py` because an ins
 ## Tests
 
 ```
-python3 -m unittest discover -s tools -p "test_*.py"
+python3 -m unittest discover -s tools
+python3 -m unittest discover -s modules/spec/tests
+python3 -m unittest discover -s modules/quick/tests
 ```
+
+## Migrating from Han 0.2
+
+- Existing projects keep working: an entry without a `method` is read as the `spec` method, its old phase becomes the stage (`idea`, `brief-approved`, `spec-approved`) and the `full` lane is called `standard`. Your documents are untouched.
+- `phase --set X` is gone. Use `phase --name N --to define:<stage>|building|done|parked|dropped|resume [--approved]`. Old values map to: `idea` → `define:idea`, `brief-approved` → `define:brief-approved`, `spec-approved` → `define:spec-approved`, `building` → `building`.
+- `check --stage brief|spec|build` is now `check --to brief-approved|spec-approved|build` (the old option still works for this release and prints a deprecation note). A gate for an approval stage fails with `approval by the user is required` until the user has approved: skills ask, then pass `--approved`.
+- The `Status:` lines of the spec method's documents are written by the method at the gate; do not edit them by hand.
+- The lane `full` is `standard` now (`new --lane full` is not accepted by methods; `standard` and `fast` are).
+- Plugin entries with stages `idea` or `spec` still work (the `spec` method declares them); prefer `define`.
+- Fast-lane projects (brief and tasks, no spec) need a non-empty success signal in the brief before `done`: the fast lane takes its acceptance items from it, and the build gate refuses an empty one.
+- An open `[QUESTION]` in the spec or plan now blocks the approval of the spec stage too (before it was a warning there and an error only at build).
+- A project whose method names no decisions document gets `han/decisions.md` from the core; `docs.all` of the spec method now lists `han/method.json`.
 
 ## License
 

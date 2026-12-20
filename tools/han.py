@@ -22,20 +22,34 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 COMMAND_RE = re.compile(r"^/[a-z0-9-]+(:[a-z0-9-]+)?$")
 LANGS = ("en", "tr")
 KINDS = ("personal", "work")
-STAGES = ("idea", "spec", "build", "release")
+CORE_STAGES = ("define", "build", "release")
 COSTS = ("low", "medium", "high")
 PLATFORMS = ("android", "ios", "web", "desktop", "cli", "library")
 OSES = ("darwin", "linux", "windows")
 ARTIFACT_TYPES = ("apk", "aab", "app", "ipa", "url", "dir", "file")
 SLOT_CONTRACTS = {"build.compile": ("compile-input/v1", "compile-report/v1"),
                   "build.verify": ("verify-input/v1", "verify-report/v1")}
-SLOTS = tuple(SLOT_CONTRACTS) + ("build.precheck", "build.review", "idea.research", "release.deliver")
-CONTRACTS = ("compile-input/v1", "compile-report/v1", "verify-input/v1", "verify-report/v1")
+SLOTS = ("define",) + tuple(SLOT_CONTRACTS) + ("build.precheck", "build.review", "idea.research", "release.deliver")
+DEFINE_CONTRACTS = {"scaffold": ("define-scaffold/v1", "define-scaffold-result/v1"),
+                    "report": ("define-report-request/v1", "define-report/v1"),
+                    "gate": ("define-gate/v1", "define-gate-result/v1"),
+                    "update": ("define-update/v1", "define-update-result/v1")}
+DEFINE_ACTIONS = tuple(DEFINE_CONTRACTS)
+CONTRACTS = ("compile-input/v1", "compile-report/v1", "verify-input/v1", "verify-report/v1") + tuple(
+    c for pair in DEFINE_CONTRACTS.values() for c in pair)
 COMPILE_STATUSES = ("ok", "fail", "blocked", "skipped")
 VERIFY_STATUSES = ("pass", "fail", "blocked", "skipped")
 STEP_STATUSES = ("pass", "warn", "fail", "blocked", "skipped")
-PHASES = ("idea", "brief-approved", "spec-approved", "building", "done")
+PHASES = ("define", "building", "done")
 SIDE_PHASES = ("parked", "dropped")
+FINAL_PHASES = ("done", "dropped")
+LEGACY_LANES = {"full": "standard"}
+UPDATE_TYPES = ("task_done", "task_reopen", "decision", "note")
+DEFAULT_METHOD = "spec"
+CORE_DECISIONS = "han/decisions.md"
+KEEP_REPORT_RUNS = 20
+DECISIONS_TITLE = {"en": "decisions", "tr": "kararlar"}
+BUILTIN_MODULES_DIR = REPO_ROOT / "modules"
 CONTEXT_LIMIT = 2000
 FIELD_LIMIT = 160
 GITIGNORE = """.DS_Store
@@ -51,34 +65,7 @@ dist/
 han/runs/
 """
 
-HEADINGS = {
-    "brief": {
-        "en": ["Problem", "Users", "Success signal", "Non-goals", "Risks and assumptions", "Alternatives", "Decision"],
-        "tr": ["Sorun", "Kullanıcılar", "Başarı işareti", "Kapsam dışı", "Riskler ve varsayımlar", "Alternatifler", "Karar"],
-    },
-    "spec": {
-        "en": ["Overview", "Requirements", "Non-functional", "Open questions"],
-        "tr": ["Genel bakış", "Gereksinimler", "İşlevsel olmayan", "Açık sorular"],
-    },
-    "plan": {
-        "en": ["Approach", "Components", "Decisions", "Testing", "Risks"],
-        "tr": ["Yaklaşım", "Bileşenler", "Kararlar", "Test", "Riskler"],
-    },
-    "tasks": {"en": ["Tasks"], "tr": ["Görevler"]},
-}
-REQUIREMENTS_HEADING = {"en": "Requirements", "tr": "Gereksinimler"}
-
-TEMPLATE_FILES = ["brief.md", "spec.md", "plan.md", "tasks.md", "decisions.md"]
 ROOT_TEMPLATE_FILES = ["CLAUDE.md", "README.md"]
-FAST_SKIP = {"spec.md", "plan.md"}
-
-TASK_RE = re.compile(r"^- \[( |x)\] T(\d+):?(?: \[P\])? (.*)$")
-TASK_LIKE_RE = re.compile(r"^- \[[ xX]\] T")
-TASK_REFS_RE = re.compile(r"\((R\d+(?:\s*,\s*R\d+)*)\)\s*$")
-REQ_RE = re.compile(r"^###\s+R(\d+)\b")
-SCENARIO_RE = re.compile(r"^\s*- WHEN\b.*\bTHEN\b")
-STATUS_RE = re.compile(r"^Status:\s*(draft|approved)\s*$")
-DECISION_RE = re.compile(r"^Decision:\s*(go|park|drop)\s*$", re.M)
 
 
 class Fail(Exception):
@@ -133,14 +120,30 @@ def load_config():
     if not isinstance(cfg, dict):
         raise Fail("config.json must be an object", 2)
     cfg.setdefault("parallel_devices", False)
+    cfg.setdefault("default_method", DEFAULT_METHOD)
+    cfg.setdefault("disabled_modules", [])
     return cfg
+
+
+def normalize_project(p):
+    """Bring a Han 0.2 project entry (no `method`) up to the 0.3 shape, in memory: the original method module,
+    the old phase becomes the stage of the `define` phase, the old lane name is mapped."""
+    if not isinstance(p, dict) or "method" in p:
+        return p
+    p = dict(p)
+    p["method"] = DEFAULT_METHOD
+    if p.get("phase") not in PHASES + SIDE_PHASES:
+        p["stage"] = p.get("phase")
+        p["phase"] = "define"
+    p["lane"] = LEGACY_LANES.get(p.get("lane"), p.get("lane"))
+    return p
 
 
 def load_projects():
     data = read_json(data_home() / "projects.json")
     if not isinstance(data, list):
         raise Fail("projects.json must be a list", 2)
-    return data
+    return [normalize_project(p) for p in data]
 
 
 def load_plugins():
@@ -158,15 +161,17 @@ def find_project(name):
     raise Fail(f"unknown project {name!r}")
 
 
-def next_step(p):
-    phase, lane = p.get("phase"), p.get("lane")
-    if phase == "idea":
-        return "/han:idea"
-    if phase == "brief-approved":
-        return "/han:spec" if lane == "full" else "/han:build"
-    if phase in ("spec-approved", "building"):
-        return "/han:build"
-    return None
+def effective_next(p):
+    """What to do next, from the method's cached report; the core only decides for the side phases."""
+    phase = p.get("phase")
+    if phase in FINAL_PHASES:
+        return None
+    if phase == "parked":
+        return {"text": f"Resume with `han.py phase --name {p.get('name')} --to resume`", "command": None}
+    nxt = p.get("next")
+    if nxt is None and phase == "building":
+        return {"text": "Continue building", "command": "/han:build"}
+    return nxt
 
 
 # ---- init / config / roots ----
@@ -232,10 +237,14 @@ def cmd_config(args):
         if args.value.lower() not in ("true", "false"):
             raise Fail("parallel_devices must be true or false")
         cfg["parallel_devices"] = args.value.lower() == "true"
+    elif parts == ["default_method"]:
+        valid_name(args.value, "method")
+        resolve_method(args.value, for_new=True)
+        cfg["default_method"] = args.value
     elif len(parts) == 3 and parts[0] == "policies" and parts[1] in KINDS and parts[2] in POLICY_FIELDS:
         cfg.setdefault("policies", {}).setdefault(parts[1], {})[parts[2]] = parse_policy_value(parts[2], args.value)
     else:
-        raise Fail(f"cannot set {args.key!r}; settable: language, parallel_devices, policies.<personal|work>.<{'|'.join(POLICY_FIELDS)}> (use `root` for roots)")
+        raise Fail(f"cannot set {args.key!r}; settable: language, parallel_devices, default_method, policies.<personal|work>.<{'|'.join(POLICY_FIELDS)}> (use `root` for roots)")
     write_json(data_home() / "config.json", cfg)
     out({"ok": True, "key": args.key})
     return 0
@@ -285,26 +294,41 @@ def render(text, values):
     return text
 
 
+def clear_folder(path):
+    for child in path.iterdir():
+        if child.is_dir() and not child.is_symlink():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
+
+
 def cmd_new(args):
     name = valid_name(args.name, "project name")
     cfg = load_config()
     lang = args.language or cfg.get("language", "en")
     if lang not in LANGS:
         raise Fail(f"language must be one of {', '.join(LANGS)}")
-    if args.lane not in ("full", "fast"):
-        raise Fail("lane must be full or fast")
+    method = args.method or cfg.get("default_method", DEFAULT_METHOD)
+    valid_name(method, "method")
+    mod, mentry = resolve_method(method, for_new=True)
+    lane = args.lane or mentry["default_lane"]
+    if lane not in mentry["lanes"]:
+        raise Fail(f"lane {lane!r} is not offered by method {method!r}; lanes: {', '.join(mentry['lanes'])}")
     valid_name(args.root, "root id")
     root = next((r for r in cfg.get("roots", []) if r.get("id") == args.root), None)
     if root is None:
         raise Fail(f"unknown root {args.root!r}")
     kind = root.get("kind")
+    if kind not in mentry["kinds"]:
+        raise Fail(f"method {method!r} is not allowed for {kind} projects")
+    if mentry.get("roots") and args.root not in mentry["roots"]:
+        raise Fail(f"method {method!r} is not allowed in root {args.root!r}")
     projects = load_projects()
     if any(p.get("name") == name for p in projects):
         raise Fail(f"project {name!r} already exists")
 
     tdir = TEMPLATES_DIR / lang
-    wanted = [f for f in TEMPLATE_FILES if not (args.lane == "fast" and f in FAST_SKIP)] + ROOT_TEMPLATE_FILES
-    missing = [str(tdir / f) for f in wanted if not (tdir / f).is_file()]
+    missing = [str(tdir / f) for f in ROOT_TEMPLATE_FILES if not (tdir / f).is_file()]
     if missing:
         raise Fail("missing templates: " + ", ".join(missing), 2)
 
@@ -318,15 +342,8 @@ def cmd_new(args):
         raise Fail(f"folder {proj} exists and is not empty")
 
     date = today()
-    values = {"name": name, "date": date, "kind": kind}
-    docs = proj / "han"
     try:
-        docs.mkdir(parents=True, exist_ok=True)
-        for f in wanted:
-            dest = (proj if f in ROOT_TEMPLATE_FILES else docs) / f
-            dest.write_text(render((tdir / f).read_text(encoding="utf-8"), values), encoding="utf-8")
-        if not (proj / ".gitignore").exists():
-            (proj / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
+        proj.mkdir(parents=True, exist_ok=True)
         git = subprocess.run(["git", "init", "-b", "main", str(proj)], capture_output=True, text=True)
         if git.returncode != 0:
             raise Fail("git init failed: " + git.stderr.strip(), 2)
@@ -335,21 +352,39 @@ def cmd_new(args):
             git = subprocess.run(["git", "-C", str(proj), "config", "user.email", email], capture_output=True, text=True)
             if git.returncode != 0:
                 raise Fail("git config failed: " + git.stderr.strip(), 2)
+        sc = run_define(proj, mod, mentry, "scaffold", {"project": str(proj), "name": name, "language": lang,
+                                                        "lane": lane, "kind": kind})
+        if sc["status"] != "ok":
+            raise Fail(f"method {method!r} could not scaffold the project: {sc['summary']}")
+        rep = run_define(proj, mod, mentry, "report", {"project": str(proj)})
+        if normalize_docs(rep):
+            core_decisions_file(proj, name, lang)
+        values = {"name": name, "date": date, "kind": kind, "method": method, "lane": sc["lane"],
+                  "docs": ", ".join(f"`{d}`" for d in rep["docs"]["all"]) or "(none)",
+                  "how": rep["docs"].get("how") or "",
+                  "decisions": rep["docs"].get("decisions") or "han/decisions.md"}
+        for f in ROOT_TEMPLATE_FILES:
+            (proj / f).write_text(render((tdir / f).read_text(encoding="utf-8"), values), encoding="utf-8")
+        if not (proj / ".gitignore").exists():
+            (proj / ".gitignore").write_text(GITIGNORE, encoding="utf-8")
     except (Fail, OSError, FileNotFoundError):
         if not existed:
             shutil.rmtree(proj, ignore_errors=True)
+        elif proj.is_dir():
+            clear_folder(proj)
         raise
-    entry = {"name": name, "path": str(proj), "root": args.root, "kind": kind, "lane": args.lane,
-             "phase": "idea", "language": lang, "created": date, "updated": date,
+    entry = {"name": name, "path": str(proj), "root": args.root, "kind": kind, "method": method, "lane": sc["lane"],
+             "phase": "define", "stage": sc["stage"], "language": lang, "created": date, "updated": date,
              "platforms": detect_platforms(proj), "platforms_manual": False, "module_prefs": {}}
+    apply_report(entry, rep)
     projects.append(entry)
     write_json(data_home() / "projects.json", projects)
-    out({**entry, "docs_dir": str(docs)})
+    out({**entry, "docs_dir": str(proj / "han"), "docs": rep["docs"], "guides": method_guides(mod, mentry)})
     return 0
 
 
 def cmd_list(args):
-    out([{**p, "next": next_step(p)} for p in load_projects()])
+    out([{**p, "next": effective_next(p)} for p in load_projects()])
     return 0
 
 
@@ -372,235 +407,358 @@ def project_at(cwd, projects):
 
 def cmd_where(args):
     p = project_at(args.cwd or os.getcwd(), load_projects())
-    out({**p, "next": next_step(p)} if p else None)
+    out({**p, "next": effective_next(p)} if p else None)
     return 0
+
+
+# ---- define slot: running the method module ----
+
+def resolve_method(name, for_new=False):
+    """The method module for `name` and its define entry, or a refusal with a hint."""
+    code = 1 if for_new else 3
+    mod = next((m for m in load_modules() if m.get("name") == name), None)
+    if mod is None:
+        raise Fail(f"method module {name!r} is not registered; run `module add --path <dir>` "
+                   "or pick another with --method (see `define methods`)", code)
+    if mod.get("disabled"):
+        raise Fail(f"method module {name!r} is disabled; run `module enable --name {name}`", code)
+    entry = next((s for s in mod["manifest"]["slots"] if s["slot"] == "define"), None)
+    if entry is None:
+        raise Fail(f"module {name!r} does not fill the define slot", code)
+    stale = stale_reason(mod)
+    if stale:
+        raise Fail(f"method module {name!r} is {stale_blocker(stale)}", 3)
+    blockers = [missing_reason(m) for m in missing_requirements(entry)]
+    if entry.get("os") and current_os() not in entry["os"]:
+        blockers.append("os not supported")
+    if blockers:
+        raise Fail(f"method module {name!r} is unavailable: {'; '.join(blockers)}", 3)
+    return mod, entry
+
+
+def project_method(p):
+    return resolve_method(p.get("method"), for_new=False)
+
+
+def method_guides(mod, entry):
+    root = Path(mod["root"])
+    res = {}
+    for key in GUIDE_KEYS:
+        raw = entry.get("guides", {}).get(key)
+        path = root / raw[len(MODULE_ROOT_PREFIX):] if raw else None
+        res[key] = str(path) if path and path.is_file() and inside(path, root) else None
+    return res
+
+
+def run_define(project, mod, entry, action, fields):
+    """Write input.json, run the method's entry, validate output.json against the action's contract and return it.
+    A module that cannot run (timeout, cannot start) is `blocked` (exit 3); invalid output is exit 1."""
+    in_name, out_name = DEFINE_CONTRACTS[action]
+    project = Path(project)
+    if not project.is_dir():
+        raise Fail(f"project folder {project} does not exist; restore it, or drop the project with "
+                   "`phase --to dropped`", 2)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    runs_dir = project / "han" / "runs"
+    out_dir = runs_dir / stamp / f"define-{action}"
+    out_dir.mkdir(parents=True)
+    input_path, output_path = out_dir / "input.json", out_dir / "output.json"
+    write_json(input_path, {"contract": in_name, **fields})
+    argv = substitute(entry["entry"]["argv"], {"${MODULE_ROOT}": mod["root"], "{input}": str(input_path),
+                                               "{output}": str(output_path), "{action}": action,
+                                               "{project}": str(project)})
+    code, problem = run_process(argv, str(project), entry["timeout_s"], out_dir / "runner.log")
+    label = f"method {mod['name']} {action}"
+    if problem == "timeout":
+        raise Fail(f"{label}: timed out after {entry['timeout_s']} s (see {out_dir})", 3)
+    if problem:
+        raise Fail(f"{label}: {problem}", 3)
+    try:
+        result = json.loads(output_path.read_text(encoding="utf-8"))
+        errors = validate_contract(out_name, result, project=str(project))
+    except OSError:
+        result, errors = None, [f"output.json was not written (exit {code}; see {out_dir / 'runner.log'})"]
+    except json.JSONDecodeError as e:
+        result, errors = None, [f"output.json is not valid JSON: {e}"]
+    if action != "report":
+        status = "invalid" if errors else ("ok" if result.get("ok", result.get("status") == "ok") else "refused")
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        with open(runs_dir / "index.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps({"time": datetime.datetime.now().isoformat(timespec="seconds"), "module": mod["name"],
+                                "slot": "define", "action": action, "status": status, "exit_code": code,
+                                "run": stamp, "run_dir": str(out_dir)}, ensure_ascii=False) + "\n")
+    if errors:
+        raise Fail(f"{label}: invalid output: " + "; ".join(errors[:3]), 1)
+    if action == "report":
+        prune_report_runs(runs_dir)
+    return result
+
+
+def prune_report_runs(runs_dir, keep=KEEP_REPORT_RUNS):
+    """Reports run on every status call: keep only the newest `keep` report folders."""
+    try:
+        folders = sorted(d for d in runs_dir.glob("*/define-report") if d.is_dir())
+        for d in folders[:-keep] if len(folders) > keep else []:
+            shutil.rmtree(d, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                d.parent.rmdir()
+    except OSError:
+        pass
+
+
+def normalize_docs(rep):
+    """Fill `docs.context` (default: all documents) and, when the method names no decisions document, the core's own.
+    Returns True when the core keeps the decisions document."""
+    docs = rep["docs"]
+    core_owned = docs.get("decisions") is None
+    if core_owned:
+        docs["decisions"] = CORE_DECISIONS
+        if CORE_DECISIONS not in docs["all"]:
+            docs["all"] = docs["all"] + [CORE_DECISIONS]
+    if docs.get("context") is None:
+        docs["context"] = list(docs["all"])
+    return core_owned
+
+
+def core_decisions_file(project, name, language):
+    path = Path(project) / CORE_DECISIONS
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# {name} — {DECISIONS_TITLE.get(language, 'decisions')}\n", encoding="utf-8")
+    return path
+
+
+def core_decision_text(a):
+    first, _, rest = a["text"].strip().partition("\n")
+    body = rest.strip() or first.strip()
+    return f"## {today()} - {first.strip()[:80]}\n{body}\n"
+
+
+def apply_report(p, rep):
+    """Mirror what the core needs from a define report into the project entry (mutates `p`)."""
+    p["stage"] = rep["stage"]
+    p["lane"] = rep["lane"]
+    p["status_line"] = rep["status_line"]
+    p["next"] = rep.get("next")
+
+
+def save_project(p):
+    projects = load_projects()
+    for i, x in enumerate(projects):
+        if x.get("name") == p["name"]:
+            projects[i] = p
+            break
+    else:
+        raise Fail(f"unknown project {p['name']!r}")
+    write_json(data_home() / "projects.json", projects)
+
+
+def define_report(p, mod, entry, save=True):
+    rep = run_define(p["path"], mod, entry, "report", {"project": str(Path(p["path"]))})
+    normalize_docs(rep)
+    apply_report(p, rep)
+    if save:
+        save_project(p)
+    return rep
+
+
+def define_gate(p, mod, entry, to, approved):
+    res = run_define(p["path"], mod, entry, "gate", {"project": str(Path(p["path"])), "to": to,
+                                                    "approved_by_user": bool(approved)})
+    p["stage"] = res["stage"]
+    return res
+
+
+def open_tasks(rep):
+    return [t for t in rep["tasks"] if not t["done"]]
+
+
+def not_ready_text(rep):
+    errors = rep["gate"]["errors"]
+    if errors:
+        return "; ".join(errors)
+    if not rep["requirements"]:
+        return "no requirements"
+    return f"stage {rep['stage']} is not the last stage ({rep['stages'][-1]})"
+
+
+PHASE_TARGETS = ("define", "building", "done", "parked", "dropped", "resume")
 
 
 def cmd_phase(args):
-    projects = load_projects()
-    valid_name(args.project, "project name")
-    p = next((x for x in projects if x.get("name") == args.project), None)
+    valid_name(args.name, "project name")
+    p = next((x for x in load_projects() if x.get("name") == args.name), None)
     if p is None:
-        raise Fail(f"unknown project {args.project!r}")
-    target = args.set
-    order = [ph for ph in PHASES if not (p["lane"] == "fast" and ph == "spec-approved")]
-    if target not in order and target not in SIDE_PHASES:
-        raise Fail(f"phase {target!r} is not valid for a {p['lane']} lane project")
-    current = p["phase"]
-    if target not in SIDE_PHASES and target != current:
-        # Resuming from parked/dropped restarts at idea, so only idea or brief-approved are reachable.
-        base = order.index(current) if current in order else 0
-        idx = order.index(target)
-        if idx > base + 1:
-            raise Fail(f"cannot move from {current} to {target}: would skip {order[base + 1]}")
-        if target == "done":
-            open_n = run_check(p, "build")["open_tasks"]
-            if open_n:
-                raise Fail(f"cannot set done: {open_n} open task(s) in tasks.md")
-        stage = {"spec-approved": "spec", "building": "build"}.get(target)
-        if stage and idx > base:
-            res = run_check(p, stage)
-            if not res["ok"]:
-                raise Fail(f"gate {target} failed: " + "; ".join(res["errors"]))
-    p["phase"] = target
+        raise Fail(f"unknown project {args.name!r}")
+    target, _, stage_t = args.to.partition(":")
+    if target not in PHASE_TARGETS or (target == "define") != bool(stage_t):
+        raise Fail(f"invalid phase target {args.to!r}; use define:<stage>, building, done, parked, dropped or resume")
+    cur = p["phase"]
+    if target == "resume":
+        if cur != "parked":
+            raise Fail(f"cannot resume: project is {cur}, not parked")
+        back = p.pop("parked_from", None) or {}
+        p["phase"] = back.get("phase") if back.get("phase") in PHASES else "define"
+    elif target in SIDE_PHASES:
+        if cur in FINAL_PHASES:
+            raise Fail(f"cannot move a {cur} project to {target}")
+        if target == "parked":
+            if cur == "parked":
+                raise Fail("project is already parked")
+            p["parked_from"] = {"phase": cur}
+        else:
+            p.pop("parked_from", None)
+        p["phase"] = target
+    else:
+        if cur in FINAL_PHASES or cur == "parked":
+            raise Fail(f"cannot move a {cur} project to {args.to}" + ("; resume it first" if cur == "parked" else ""))
+        mod, entry = project_method(p)
+        rep = define_report(p, mod, entry, save=False)
+        if target == "define":
+            stages = rep["stages"]
+            if stage_t not in stages:
+                raise Fail(f"unknown stage {stage_t!r} for method {mod['name']}; stages: {', '.join(stages)}")
+            ci, ti = stages.index(rep["stage"]), stages.index(stage_t)
+            if ti > ci + 1:
+                raise Fail(f"cannot move from {rep['stage']} to {stage_t}: would skip {stages[ci + 1]}")
+            to = stage_t
+        elif target == "building":
+            if not rep["ready"]:
+                raise Fail(f"cannot start building: method {mod['name']} reports not ready: {not_ready_text(rep)}")
+            to = "build"
+        else:
+            if cur != "building":
+                raise Fail(f"cannot set done from {cur}; set building first")
+            left = open_tasks(rep)
+            if left:
+                raise Fail(f"cannot set done: {len(left)} open task(s): " + ", ".join(t["id"] for t in left))
+            if not rep["ready"]:
+                raise Fail(f"cannot set done: method {mod['name']} reports not ready: {not_ready_text(rep)}")
+            to = "done"
+        res = define_gate(p, mod, entry, to, args.approved)
+        if not res["ok"]:
+            raise Fail(f"gate {args.to} failed: " + "; ".join(res["errors"]))
+        if target == "define" and res["stage"] != stage_t:
+            raise Fail(f"gate {args.to} did not move the stage (module stage is {res['stage']})"
+                       + ("; " + "; ".join(res["warnings"]) if res["warnings"] else ""))
+        p["phase"] = target
+        define_report(p, mod, entry, save=False)
     p["updated"] = today()
-    write_json(data_home() / "projects.json", projects)
-    out(p)
+    save_project(p)
+    out({**p, "next": effective_next(p)})
     return 0
 
 
-# ---- documents and check ----
-
-def split_headings(text):
-    """Return [(heading, [lines])] for `## ` sections, ignoring code fences."""
-    sections, cur, fence = [], None, False
-    for line in text.splitlines():
-        if line.lstrip().startswith("```"):
-            fence = not fence
-        m = None if fence else re.match(r"^##\s+(.+?)\s*$", line)
-        if m and not line.startswith("###"):
-            cur = (m.group(1), [])
-            sections.append(cur)
-        elif cur is not None:
-            cur[1].append(line)
-    return sections
-
-
-def check_headings(label, text, required, errors):
-    found = [h for h, _ in split_headings(text)]
-    pos = 0
-    for req in required:
-        if req not in found:
-            errors.append(f"{label}: missing heading '## {req}'")
-        elif req not in found[pos:]:
-            errors.append(f"{label}: heading '## {req}' is out of order")
-        else:
-            pos = found.index(req, pos) + 1
-
-
-def read_doc(proj, fname, errors):
-    path = Path(proj["path"]) / "han" / fname
-    if not path.is_file():
-        errors.append(f"{fname}: file not found")
-        return None
-    return path.read_text(encoding="utf-8")
-
-
-def status_of(text):
-    lines = text.splitlines()
-    m = STATUS_RE.match(lines[1]) if len(lines) > 1 else None
-    return m.group(1) if m else None
-
-
-def check_doc(proj, fname, kind, lang, errors):
-    text = read_doc(proj, fname, errors)
-    if text is None:
-        return None
-    check_headings(fname, text, HEADINGS[kind][lang], errors)
-    if status_of(text) is None:
-        errors.append(f"{fname}: line 2 must be 'Status: draft' or 'Status: approved'")
-    return text
-
-
-def parse_tasks(text):
-    tasks = []
-    for line in text.splitlines():
-        m = TASK_RE.match(line)
-        if m:
-            refs = TASK_REFS_RE.search(m.group(3))
-            ids = [r.strip() for r in refs.group(1).split(",")] if refs else []
-            tasks.append({"id": "T" + m.group(2), "done": m.group(1) == "x", "refs": ids})
-    return tasks
-
-
-def check_tasks(text, errors, warnings):
-    """Parse tasks; report malformed task lines (warning) and duplicate ids (error)."""
-    tasks = parse_tasks(text)
-    seen = set()
-    for t in tasks:
-        if t["id"] in seen:
-            errors.append(f"tasks.md: duplicate task id {t['id']}")
-        seen.add(t["id"])
-    for i, line in enumerate(text.splitlines(), 1):
-        if TASK_LIKE_RE.match(line) and not TASK_RE.match(line):
-            warnings.append(f"tasks.md:{i}: line looks like a task but does not parse (expected '- [ ] T<n> text')")
-    return tasks
-
-
-def parse_requirements(text, lang, errors):
-    reqs = {}
-    for heading, lines in split_headings(text):
-        if heading != REQUIREMENTS_HEADING[lang]:
-            continue
-        cur = None
-        for line in lines:
-            m = REQ_RE.match(line)
-            if m:
-                rid = "R" + m.group(1)
-                if rid in reqs:
-                    errors.append(f"spec.md: duplicate requirement id {rid}")
-                    cur = None
-                else:
-                    cur = reqs[rid] = {"scenarios": 0}
-            elif line.startswith("### ") or line.startswith("## "):
-                cur = None
-            elif cur is not None and SCENARIO_RE.match(line):
-                cur["scenarios"] += 1
-    return reqs
-
-
-def check_brief(proj, lang, errors, approved):
-    text = check_doc(proj, "brief.md", "brief", lang, errors)
-    if text is None:
-        return
-    m = DECISION_RE.search(text)
-    if not m:
-        errors.append("brief.md: missing 'Decision: go|park|drop' line")
-    if approved:
-        if status_of(text) != "approved":
-            errors.append("brief.md: Status must be approved")
-        if m and m.group(1) != "go":
-            errors.append(f"brief.md: Decision is {m.group(1)}, must be go")
-
-
-def check_spec_stage(proj, lang, errors, warnings):
-    check_brief(proj, lang, errors, approved=True)
-    spec = check_doc(proj, "spec.md", "spec", lang, errors)
-    check_doc(proj, "plan.md", "plan", lang, errors)
-    tasks_text = check_doc(proj, "tasks.md", "tasks", lang, errors)
-    reqs = parse_requirements(spec, lang, errors) if spec else {}
-    for rid, r in reqs.items():
-        if r["scenarios"] < 1:
-            errors.append(f"spec.md: requirement {rid} has no '- WHEN … THEN …' scenario")
-    if spec and not reqs:
-        errors.append("spec.md: no requirements (add at least one '### R<n>' under Requirements)")
-    if tasks_text is not None:
-        tasks = check_tasks(tasks_text, errors, warnings)
-        if not tasks:
-            errors.append("tasks.md: needs at least one task")
-        referenced = set()
-        for t in tasks:
-            for ref in t["refs"]:
-                referenced.add(ref)
-                if spec and ref not in reqs:
-                    errors.append(f"tasks.md: {t['id']} references unknown requirement {ref}")
-        if spec:
-            for rid in reqs:
-                if rid not in referenced:
-                    warnings.append(f"requirement {rid} is not referenced by any task")
-
-
-def run_check(proj, stage):
-    lang = proj.get("language")
-    if lang not in LANGS:
-        try:
-            lang = load_config().get("language", "en")
-        except Fail:
-            lang = "en"
-        if lang not in LANGS:
-            lang = "en"
-    errors, warnings, open_tasks = [], [], 0
-    lane = proj.get("lane")
-    if stage == "brief":
-        check_brief(proj, lang, errors, approved=False)
-    elif stage == "spec":
-        if lane != "full":
-            errors.append("fast lane projects have no spec stage")
-        else:
-            check_spec_stage(proj, lang, errors, warnings)
-    else:
-        if lane == "full":
-            check_spec_stage(proj, lang, errors, warnings)
-            for fname in ("spec.md", "plan.md"):
-                path = Path(proj["path"]) / "han" / fname
-                if not path.is_file():
-                    continue
-                text = path.read_text(encoding="utf-8")
-                if status_of(text) != "approved":
-                    errors.append(f"{fname}: Status must be approved")
-                for i, line in enumerate(text.splitlines(), 1):
-                    if "[QUESTION]" in line:
-                        errors.append(f"{fname}:{i}: unresolved [QUESTION]")
-        else:
-            check_brief(proj, lang, errors, approved=True)
-            text = check_doc(proj, "tasks.md", "tasks", lang, errors)
-            if text is not None and not check_tasks(text, errors, warnings):
-                errors.append("tasks.md: needs at least one task")
-        path = Path(proj["path"]) / "han" / "tasks.md"
-        if path.is_file():
-            open_tasks = sum(1 for t in parse_tasks(path.read_text(encoding="utf-8")) if not t["done"])
-    # Dedupe: build in the full lane can hit the same finding twice.
-    errors = list(dict.fromkeys(errors))
-    return {"ok": not errors, "errors": errors, "warnings": warnings, "open_tasks": open_tasks}
-
-
 def cmd_check(args):
-    res = run_check(find_project(args.project), args.stage)
+    p = find_project(args.name)
+    to = args.to
+    if args.stage:
+        print("han: check --stage is deprecated; use check --to", file=sys.stderr)
+        to = to or args.stage
+    mod, entry = project_method(p)
+    rep = define_report(p, mod, entry)
+    if to:
+        res = define_gate(p, mod, entry, to, False)
+        save_project(p)
+        ok, errors, warnings, stage = res["ok"], res["errors"], res["warnings"], res["stage"]
+    else:
+        g = rep["gate"]
+        ok, errors, warnings, stage = g["ok"], g["errors"], g["warnings"], rep["stage"]
+    out({"ok": ok, "to": to, "stage": stage, "errors": errors, "warnings": warnings,
+         "open_items": rep["gate"]["open_items"], "open_tasks": len(open_tasks(rep))})
+    return 0 if ok else 1
+
+
+def read_actions(path):
+    raw = read_json_file(path)
+    actions = raw.get("actions") if isinstance(raw, dict) else raw
+    if not isinstance(actions, list):
+        raise Fail("--file must hold a JSON list of actions or an object with an `actions` list")
+    return actions
+
+
+def methods_summary():
+    try:
+        default = load_config().get("default_method", DEFAULT_METHOD)
+    except Missing:
+        default = DEFAULT_METHOD
+    rows = []
+    for m in load_modules():
+        entry = next((s for s in m["manifest"]["slots"] if s["slot"] == "define"), None)
+        if entry is None:
+            continue
+        rows.append({"name": m["name"], "version": m["version"], "summary": m["summary"], "builtin": bool(m.get("builtin")),
+                     "disabled": bool(m.get("disabled")), "default": m["name"] == default, "lanes": entry["lanes"],
+                     "default_lane": entry["default_lane"], "guides": method_guides(m, entry),
+                     "kinds": entry["kinds"], "roots": entry.get("roots")})
+    return rows
+
+
+def cmd_define(args):
+    if args.action == "methods":
+        out(methods_summary())
+        return 0
+    if not args.name:
+        raise Fail("--name is required", 2)
+    p = find_project(args.name)
+    mod, entry = project_method(p)
+    if args.action == "guide":
+        which = args.which or "idea"
+        if which not in GUIDE_KEYS:
+            raise Fail(f"--which must be one of {', '.join(GUIDE_KEYS)}", 2)
+        path = method_guides(mod, entry)[which]
+        out({"method": mod["name"], "which": which, "path": path,
+             "content": Path(path).read_text(encoding="utf-8") if path else None})
+        return 0 if path else 1
+    if args.action == "report":
+        out(define_report(p, mod, entry))
+        return 0
+    if args.action == "gate":
+        if not args.to:
+            raise Fail("--to is required for define gate", 2)
+        res = define_gate(p, mod, entry, args.to, args.approved)
+        save_project(p)
+        out(res)
+        return 0 if res["ok"] else 1
+    if not args.file:
+        raise Fail("--file is required for define update", 2)
+    actions = read_actions(args.file)
+    errors = validate_contract("define-update/v1", {"contract": "define-update/v1", "project": str(Path(p["path"])), "actions": actions})
+    if errors:
+        raise Fail("invalid actions: " + "; ".join(errors[:3]))
+    rep = run_define(p["path"], mod, entry, "report", {"project": str(Path(p["path"]))})
+    core_owned = normalize_docs(rep)
+    mine = [a for a in actions if core_owned and a["type"] == "decision"]
+    theirs = [a for a in actions if not (core_owned and a["type"] == "decision")]
+    if theirs:
+        res = run_define(p["path"], mod, entry, "update", {"project": str(Path(p["path"])), "actions": theirs})
+    else:
+        res = {"contract": "define-update-result/v1", "ok": True, "applied": 0, "errors": []}
+    if mine and res["ok"]:
+        path = core_decisions_file(p["path"], p["name"], p.get("language", "en"))
+        text = path.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + "\n".join(core_decision_text(a) for a in mine)
+        path.write_text(text, encoding="utf-8")
+        res = {**res, "applied": res["applied"] + len(mine)}
+    if res["applied"]:
+        define_report(p, mod, entry)
     out(res)
     return 0 if res["ok"] else 1
 
 
 # ---- plugins ----
+
+def plugin_stage_names():
+    """Stages a plugin may target: the core's lifecycle steps plus the names the registered and built-in methods declare."""
+    names = list(CORE_STAGES)
+    try:
+        for m in load_modules():
+            for s in m["manifest"]["slots"]:
+                if s.get("slot") == "define":
+                    names += [n for n in s.get("plugin_stages", []) if n not in names]
+    except Fail:
+        pass
+    return tuple(names)
+
 
 def validate_plugin(e):
     if not isinstance(e, dict):
@@ -611,7 +769,7 @@ def validate_plugin(e):
         errs.append(f"command must match {COMMAND_RE.pattern}")
     if not isinstance(e.get("summary"), str) or not e["summary"].strip():
         errs.append("summary is required")
-    for key, allowed in (("stages", STAGES), ("kinds", KINDS)):
+    for key, allowed in (("stages", plugin_stage_names()), ("kinds", KINDS)):
         v = e.get(key)
         if not isinstance(v, list) or not v or not all(x in allowed for x in v):
             errs.append(f"{key} must be a non-empty list within {list(allowed)}")
@@ -819,7 +977,196 @@ def common_input(obj, errors):
         errors.append(f"platform must be one of {list(PLATFORMS)}")
 
 
-def validate_contract(name, obj, out_dir=None):
+def rel_path_problem(value, project=None, must_exist=False):
+    """Why `value` is not a relative path inside the project, or None."""
+    if not isinstance(value, str) or not value:
+        return "must be a non-empty relative path"
+    if os.path.isabs(value) or ".." in Path(value).parts:
+        return "must be a relative path inside the project"
+    if project is not None:
+        target = Path(project) / value
+        if not inside(target, project):
+            return "must stay inside the project"
+        if must_exist and not target.exists():
+            return "does not exist"
+    return None
+
+
+def str_list(obj, key, errors, label=None):
+    v = obj.get(key)
+    if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+        errors.append(f"{label or key} must be a list of strings")
+        return []
+    return v
+
+
+def is_count(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def validate_define_contract(name, obj, project=None):
+    errors = []
+    if name in ("define-scaffold/v1", "define-report-request/v1", "define-gate/v1", "define-update/v1"):
+        check_path("project", obj.get("project"), errors)
+    if name == "define-scaffold/v1":
+        if not isinstance(obj.get("name"), str) or not NAME_RE.match(obj["name"]):
+            errors.append(f"name must match {NAME_RE.pattern}")
+        if obj.get("language") not in LANGS:
+            errors.append(f"language must be one of {list(LANGS)}")
+        if not isinstance(obj.get("lane"), str) or not obj["lane"]:
+            errors.append("lane must be a non-empty string")
+        if obj.get("kind") not in KINDS:
+            errors.append(f"kind must be one of {list(KINDS)}")
+    elif name == "define-scaffold-result/v1":
+        if obj.get("status") not in ("ok", "fail"):
+            errors.append("status must be ok or fail")
+        files = str_list(obj, "files", errors)
+        for i, f in enumerate(files):
+            problem = rel_path_problem(f, project, must_exist=obj.get("status") == "ok")
+            if problem:
+                errors.append(f"files[{i}] {problem}")
+        for k in ("stage", "lane"):
+            if not isinstance(obj.get(k), str) or (obj.get("status") == "ok" and not obj[k]):
+                errors.append(f"{k} must be a non-empty string")
+        require_str(obj, "summary", errors)
+    elif name == "define-report/v1":
+        validate_define_report(obj, errors, project)
+    elif name == "define-gate/v1":
+        if not isinstance(obj.get("to"), str) or not obj["to"]:
+            errors.append("to must be a non-empty string")
+        if not isinstance(obj.get("approved_by_user"), bool):
+            errors.append("approved_by_user must be true or false")
+    elif name == "define-gate-result/v1":
+        if not isinstance(obj.get("ok"), bool):
+            errors.append("ok must be true or false")
+        errs = str_list(obj, "errors", errors)
+        str_list(obj, "warnings", errors)
+        if obj.get("ok") is False and not errs:
+            errors.append("ok false needs at least one error")
+        if not isinstance(obj.get("stage"), str) or not obj["stage"]:
+            errors.append("stage must be a non-empty string")
+    elif name == "define-update/v1":
+        actions = obj.get("actions")
+        if not isinstance(actions, list):
+            errors.append("actions must be a list")
+        else:
+            for i, a in enumerate(actions):
+                t = a.get("type") if isinstance(a, dict) else None
+                if t not in UPDATE_TYPES:
+                    errors.append(f"actions[{i}].type must be one of {list(UPDATE_TYPES)}")
+                elif t in ("task_done", "task_reopen") and not (isinstance(a.get("id"), str) and a["id"]):
+                    errors.append(f"actions[{i}].id must be a non-empty string")
+                elif t == "decision" and not (isinstance(a.get("text"), str) and a["text"].strip()):
+                    errors.append(f"actions[{i}].text must be a non-empty string")
+                elif t == "note":
+                    problem = rel_path_problem(a.get("doc"))
+                    if problem:
+                        errors.append(f"actions[{i}].doc {problem}")
+                    if not isinstance(a.get("text"), str) or not a["text"].strip():
+                        errors.append(f"actions[{i}].text must be a non-empty string")
+    elif name == "define-update-result/v1":
+        if not isinstance(obj.get("ok"), bool):
+            errors.append("ok must be true or false")
+        if not is_count(obj.get("applied")):
+            errors.append("applied must be a number >= 0")
+        errs = str_list(obj, "errors", errors)
+        if obj.get("ok") is False and not errs:
+            errors.append("ok false needs at least one error")
+    return errors
+
+
+def validate_define_report(obj, errors, project=None):
+    for k in ("method", "stage", "lane", "status_line"):
+        if not isinstance(obj.get(k), str) or not obj[k]:
+            errors.append(f"{k} must be a non-empty string")
+    stages = obj.get("stages")
+    if not isinstance(stages, list) or not stages or not all(isinstance(s, str) and s for s in stages):
+        errors.append("stages must be a non-empty list of strings")
+    elif obj.get("stage") not in stages:
+        errors.append("stage must be one of stages")
+    if not isinstance(obj.get("ready"), bool):
+        errors.append("ready must be true or false")
+    gate = obj.get("gate")
+    if not isinstance(gate, dict):
+        errors.append("gate must be an object")
+        gate = {}
+    else:
+        if not isinstance(gate.get("ok"), bool):
+            errors.append("gate.ok must be true or false")
+        for k in ("errors", "warnings"):
+            if not isinstance(gate.get(k), list) or not all(isinstance(x, str) for x in gate[k]):
+                errors.append(f"gate.{k} must be a list of strings")
+        if not is_count(gate.get("open_items")):
+            errors.append("gate.open_items must be a number >= 0")
+    reqs = obj.get("requirements")
+    if not isinstance(reqs, list):
+        errors.append("requirements must be a list")
+        reqs = []
+    seen = set()
+    for i, r in enumerate(reqs):
+        if not isinstance(r, dict) or not isinstance(r.get("id"), str) or not r["id"] or not isinstance(r.get("title"), str):
+            errors.append(f"requirements[{i}] needs a string id and title")
+            continue
+        if r["id"] in seen:
+            errors.append(f"requirements[{i}]: duplicate id {r['id']}")
+        seen.add(r["id"])
+        acc = r.get("acceptance")
+        if not isinstance(acc, list) or not acc:
+            errors.append(f"requirements[{i}].acceptance must be a non-empty list")
+            continue
+        for j, a in enumerate(acc):
+            if not isinstance(a, dict) or not isinstance(a.get("id"), str) or not a["id"] or not isinstance(a.get("text"), str):
+                errors.append(f"requirements[{i}].acceptance[{j}] needs a string id and text")
+    if obj.get("ready") is True and not reqs:
+        errors.append("ready needs at least one requirement")
+    if obj.get("ready") is True and gate.get("ok") is False:
+        errors.append("ready cannot be true while gate.ok is false")
+    tasks = obj.get("tasks")
+    if not isinstance(tasks, list):
+        errors.append("tasks must be a list")
+        tasks = []
+    seen = set()
+    for i, t in enumerate(tasks):
+        if not isinstance(t, dict) or not isinstance(t.get("id"), str) or not t["id"] or not isinstance(t.get("text"), str):
+            errors.append(f"tasks[{i}] needs a string id and text")
+            continue
+        if t["id"] in seen:
+            errors.append(f"tasks[{i}]: duplicate id {t['id']}")
+        seen.add(t["id"])
+        for k in ("parallel", "done"):
+            if not isinstance(t.get(k), bool):
+                errors.append(f"tasks[{i}].{k} must be true or false")
+        for k in ("refs", "owns"):
+            if not isinstance(t.get(k), list) or not all(isinstance(x, str) for x in t[k]):
+                errors.append(f"tasks[{i}].{k} must be a list of strings")
+    docs = obj.get("docs")
+    if not isinstance(docs, dict):
+        errors.append("docs must be an object")
+    else:
+        for k in ("how", "decisions"):
+            if docs.get(k) is not None:
+                problem = rel_path_problem(docs.get(k), project)
+                if problem:
+                    errors.append(f"docs.{k} {problem}")
+        for key in ("all", "context"):
+            paths = docs.get(key)
+            if key == "context" and paths is None:
+                continue
+            if not isinstance(paths, list):
+                errors.append(f"docs.{key} must be a list of relative paths")
+            else:
+                for i, d in enumerate(paths):
+                    problem = rel_path_problem(d, project)
+                    if problem:
+                        errors.append(f"docs.{key}[{i}] {problem}")
+    nxt = obj.get("next")
+    if nxt is not None:
+        if not isinstance(nxt, dict) or not isinstance(nxt.get("text"), str) or \
+                (nxt.get("command") is not None and not isinstance(nxt.get("command"), str)):
+            errors.append("next must be null or {text, command|null}")
+
+
+def validate_contract(name, obj, out_dir=None, project=None):
     if name not in CONTRACTS:
         raise Fail(f"unknown contract {name!r}; known: {', '.join(CONTRACTS)}")
     errors = []
@@ -827,6 +1174,8 @@ def validate_contract(name, obj, out_dir=None):
         return ["contract file must be a JSON object"]
     if obj.get("contract") != name:
         errors.append(f"contract must be {name!r}")
+    if name.startswith("define-"):
+        return errors + validate_define_contract(name, obj, project)
     if name == "compile-input/v1":
         common_input(obj, errors)
         require_str(obj, "variant", errors, allow_null=True)
@@ -937,13 +1286,18 @@ def read_json_file(path):
 
 PLACEHOLDER_RE = re.compile(r"\$?\{[^{}]*\}")
 ALLOWED_PLACEHOLDERS = ("${MODULE_ROOT}", "{input}", "{output}")
-TOKEN_RE = re.compile(r"\$\{MODULE_ROOT\}|\{input\}|\{output\}")
+DEFINE_PLACEHOLDERS = ALLOWED_PLACEHOLDERS + ("{action}", "{project}")
+TOKEN_RE = re.compile(r"\$\{MODULE_ROOT\}|\{input\}|\{output\}|\{action\}|\{project\}")
 MODULE_ROOT_PREFIX = "${MODULE_ROOT}/"
 BARE_CMD_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
 DEFAULT_TIMEOUT_S = 1800
+DEFINE_TIMEOUT_S = 60
+DEFAULT_LANE = "standard"
+GUIDE_KEYS = ("idea", "define", "build")
 MANIFEST_KEYS = {"schema", "name", "version", "summary", "slots"}
 SLOT_KEYS = {"slot", "platforms", "os", "requires", "entry", "timeout_s", "auto", "cost", "kinds", "roots"}
+DEFINE_KEYS = {"guides", "lanes", "default_lane", "plugin_stages"}
 ENTRY_KEYS = {"type", "argv"}
 REQUIRE_KEYS = {"bin", "sdk_subdir", "hint"}
 
@@ -971,8 +1325,13 @@ def validate_manifest(m):
         errors.append("slots must be a non-empty list")
         return errors
     seen = {}
+    define_at = []
     for i, s in enumerate(slots):
         errors.extend(f"slots[{i}]: {e}" for e in validate_slot_entry(s))
+        if isinstance(s, dict) and s.get("slot") == "define":
+            define_at.append(i)
+            if len(define_at) > 1:
+                errors.append(f"slots[{i}]: slot define is already declared by slots[{define_at[0]}]")
         if isinstance(s, dict) and isinstance(s.get("platforms"), list) and isinstance(s.get("slot"), str):
             for plat in s["platforms"]:
                 if not isinstance(plat, str):
@@ -999,14 +1358,65 @@ def check_argv0(a0):
     return None
 
 
+def validate_define_keys(s):
+    errors = []
+    guides = s.get("guides")
+    if not isinstance(guides, dict) or not isinstance(guides.get("idea"), str):
+        errors.append("guides must be an object with at least an `idea` guide path")
+    else:
+        errors.extend(unknown_keys(guides, set(GUIDE_KEYS), "guides: "))
+        for k, v in guides.items():
+            if k not in GUIDE_KEYS:
+                continue
+            if not isinstance(v, str) or not v.startswith(MODULE_ROOT_PREFIX):
+                errors.append(f"guides.{k} must start with ${{MODULE_ROOT}}/")
+                continue
+            rest = v[len(MODULE_ROOT_PREFIX):]
+            if not rest or ".." in rest.split("/") or "{" in rest or "$" in rest:
+                errors.append(f"guides.{k} must be a plain path inside the module root")
+    ps = s.get("plugin_stages", [])
+    if not (isinstance(ps, list) and all(isinstance(x, str) and NAME_RE.match(x) for x in ps) and len(set(ps)) == len(ps)):
+        errors.append("plugin_stages must be a list of unique stage names")
+    lanes = s.get("lanes", [DEFAULT_LANE])
+    if not (isinstance(lanes, list) and lanes and all(isinstance(x, str) and NAME_RE.match(x) for x in lanes)
+            and len(set(lanes)) == len(lanes)):
+        errors.append("lanes must be a non-empty list of unique lane names")
+        lanes = []
+    dl = s.get("default_lane", lanes[0] if lanes else None)
+    if lanes and dl not in lanes:
+        errors.append("default_lane must be one of lanes")
+    return errors
+
+
+def guide_problems(manifest, root):
+    """Guide files that are missing or outside the module root (checked against the real folder)."""
+    problems = []
+    root = Path(root)
+    for s in manifest.get("slots", []):
+        if s.get("slot") != "define":
+            continue
+        for k, v in (s.get("guides") or {}).items():
+            path = root / v[len(MODULE_ROOT_PREFIX):]
+            if not path.is_file():
+                problems.append(f"guide {k}: {path} not found")
+            elif not inside(path, root):
+                problems.append(f"guide {k}: {path} resolves outside the module root")
+    return problems
+
+
 def validate_slot_entry(s):
     errors = []
     if not isinstance(s, dict):
         return ["must be an object"]
-    errors.extend(unknown_keys(s, SLOT_KEYS))
+    is_define = s.get("slot") == "define"
+    errors.extend(unknown_keys(s, SLOT_KEYS | DEFINE_KEYS if is_define else SLOT_KEYS))
     if s.get("slot") not in SLOTS:
         errors.append(f"slot must be one of {list(SLOTS)}")
-    if not str_list_within(s.get("platforms"), PLATFORMS):
+    if is_define:
+        if "platforms" in s:
+            errors.append("platforms must be absent for the define slot (it is platform-independent)")
+        errors.extend(validate_define_keys(s))
+    elif not str_list_within(s.get("platforms"), PLATFORMS):
         errors.append(f"platforms must be a non-empty list within {list(PLATFORMS)}")
     if "os" in s and not str_list_within(s["os"], OSES):
         errors.append(f"os must be a non-empty list within {list(OSES)}")
@@ -1044,9 +1454,9 @@ def validate_slot_entry(s):
                 errors.append(problem)
             for a in argv:
                 for tok in PLACEHOLDER_RE.findall(a):
-                    if tok not in ALLOWED_PLACEHOLDERS:
+                    if tok not in (DEFINE_PLACEHOLDERS if is_define else ALLOWED_PLACEHOLDERS):
                         errors.append(f"entry.argv has unknown placeholder {tok}")
-    t = s.get("timeout_s", DEFAULT_TIMEOUT_S)
+    t = s.get("timeout_s", DEFINE_TIMEOUT_S if is_define else DEFAULT_TIMEOUT_S)
     if isinstance(t, bool) or not isinstance(t, int) or t <= 0:
         errors.append("timeout_s must be a positive integer")
     if "auto" in s and not isinstance(s["auto"], bool):
@@ -1061,7 +1471,11 @@ def with_defaults(m):
     m = json.loads(json.dumps(m))
     for s in m["slots"]:
         s.setdefault("requires", [])
-        s.setdefault("timeout_s", DEFAULT_TIMEOUT_S)
+        s.setdefault("timeout_s", DEFINE_TIMEOUT_S if s["slot"] == "define" else DEFAULT_TIMEOUT_S)
+        if s["slot"] == "define":
+            s.setdefault("lanes", [DEFAULT_LANE])
+            s.setdefault("default_lane", s["lanes"][0])
+            s.setdefault("plugin_stages", [])
         s.setdefault("auto", False)
         s.setdefault("cost", "medium")
         s.setdefault("kinds", list(KINDS))
@@ -1091,11 +1505,48 @@ def validate_registry_entry(e):
     return errors
 
 
+def disabled_modules():
+    try:
+        return set(load_config().get("disabled_modules") or [])
+    except Missing:
+        return set()
+
+
+def builtin_modules():
+    """Modules shipped under <plugin root>/modules/*/han-module.json, validated on every load."""
+    base = Path(BUILTIN_MODULES_DIR)
+    rows = []
+    if not base.is_dir():
+        return rows
+    disabled = disabled_modules()
+    for d in sorted(base.iterdir()):
+        manifest_path = d / "han-module.json"
+        if not manifest_path.is_file():
+            continue
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise Fail(f"built-in module {d.name}: {manifest_path} is unreadable: {e}", 2)
+        errors = validate_manifest(raw)
+        if not errors:
+            errors = guide_problems(raw, d)
+        if errors:
+            raise Fail(f"built-in module {d.name} is invalid: {'; '.join(errors[:3])}", 2)
+        manifest = with_defaults(raw)
+        if any(r["name"] == manifest["name"] for r in rows):
+            raise Fail(f"built-in module name {manifest['name']!r} is declared twice", 2)
+        rows.append({"name": manifest["name"], "version": manifest["version"], "summary": manifest["summary"],
+                     "root": str(d.resolve()), "manifest": manifest, "added": None, "builtin": True,
+                     "disabled": manifest["name"] in disabled})
+    return rows
+
+
 def load_modules(strict=True):
+    """User-registered modules (modules.json) plus, when strict, the built-ins."""
     try:
         data = read_json(data_home() / "modules.json")
     except Missing:
-        return []
+        data = []
     if not isinstance(data, list):
         raise Fail("modules.json must be a list", 2)
     for i, e in enumerate(data):
@@ -1104,7 +1555,14 @@ def load_modules(strict=True):
             label = e.get("name") if isinstance(e, dict) and isinstance(e.get("name"), str) else f"#{i}"
             raise Fail(f"modules.json entry {label} is invalid: {'; '.join(errors[:3])}; "
                        "run `module remove --name NAME` and `module add --path DIR` again", 2)
-    return data
+    if not strict:
+        return data
+    builtins = builtin_modules()
+    clash = next((e["name"] for e in data if any(b["name"] == e.get("name") for b in builtins)), None)
+    if clash:
+        raise Fail(f"modules.json entry {clash} clashes with the built-in module of the same name; "
+                   f"run `module remove --name {clash}`", 2)
+    return data + builtins
 
 
 def current_os():
@@ -1143,6 +1601,8 @@ def missing_reason(m):
 
 def stale_reason(m):
     """Why the stored registration no longer matches the module on disk, or None."""
+    if m.get("builtin"):
+        return None
     root = Path(m["root"])
     if not root.is_dir():
         return f"module root {root} is missing"
@@ -1171,8 +1631,11 @@ def slot_summary(entry, stale=None):
     notes = [missing_reason(m) for m in missing]
     if stale:
         notes.insert(0, stale_blocker(stale))
-    return {"slot": entry["slot"], "platforms": entry["platforms"], "auto": entry["auto"], "cost": entry["cost"],
-            "available": os_ok and not missing and not stale, "os_supported": os_ok, "missing": notes}
+    row = {"slot": entry["slot"], "platforms": entry.get("platforms", []), "auto": entry["auto"], "cost": entry["cost"],
+           "available": os_ok and not missing and not stale, "os_supported": os_ok, "missing": notes}
+    if entry["slot"] == "define":
+        row.update(lanes=entry["lanes"], default_lane=entry["default_lane"])
+    return row
 
 
 def get_module(name, strict=True):
@@ -1192,7 +1655,12 @@ def cmd_module_add(args):
     errors = validate_manifest(raw)
     if errors:
         raise Fail("invalid module manifest: " + "; ".join(errors))
+    problems = guide_problems(raw, root)
+    if problems:
+        raise Fail("invalid module: " + "; ".join(problems))
     manifest = with_defaults(raw)
+    if any(b["name"] == manifest["name"] for b in builtin_modules()):
+        raise Fail(f"{manifest['name']!r} is the name of a built-in module; pick another name")
     mods = load_modules(strict=False)
     replaced = any(x.get("name") == manifest["name"] for x in mods)
     entry = {"name": manifest["name"], "version": manifest["version"], "summary": manifest["summary"],
@@ -1209,12 +1677,34 @@ def cmd_module_list(args):
         stale = stale_reason(m)
         rows.append({"name": m["name"], "version": m["version"], "summary": m["summary"], "root": m["root"],
                      "stale": stale is not None, "stale_reason": stale,
+                     "builtin": bool(m.get("builtin")), "disabled": bool(m.get("disabled")),
                      "slots": [slot_summary(s, stale) for s in m["manifest"]["slots"]]})
     out(rows)
     return 0
 
 
+def cmd_module_set_enabled(args):
+    valid_name(args.name, "module name")
+    if not any(b["name"] == args.name for b in builtin_modules()):
+        raise Fail(f"{args.name!r} is not a built-in module; only built-ins can be disabled "
+                   "(use `module remove` for registered modules)")
+    cfg = load_config()
+    if args.action == "disable" and cfg.get("default_method", DEFAULT_METHOD) == args.name:
+        raise Fail(f"{args.name!r} is the default method; change it first with `config set default_method <name>`")
+    names = [n for n in cfg.get("disabled_modules", []) if n != args.name]
+    if args.action == "disable":
+        names.append(args.name)
+    cfg["disabled_modules"] = names
+    write_json(data_home() / "config.json", cfg)
+    out({"ok": True, "name": args.name, "disabled": args.action == "disable"})
+    return 0
+
+
 def cmd_module_remove(args):
+    valid_name(args.name, "module name")
+    registered = any(x.get("name") == args.name for x in load_modules(strict=False))
+    if not registered and any(b["name"] == args.name for b in builtin_modules()):
+        raise Fail(f"{args.name!r} is a built-in module and cannot be removed; use `module disable --name {args.name}`")
     get_module(args.name, strict=False)
     write_json(data_home() / "modules.json", [x for x in load_modules(strict=False) if x.get("name") != args.name])
     out({"ok": True, "removed": args.name})
@@ -1233,6 +1723,8 @@ def cmd_module_check(args):
         errors = validate_manifest(raw)
         if not errors:
             slots = [slot_summary(s, stale) for s in with_defaults(raw)["slots"]]
+    if not errors:
+        errors.extend(guide_problems(raw, m["root"]))
     if stale and not errors:
         errors.append(stale_blocker(stale))
     res = {"name": m["name"], "valid": not errors, "errors": errors, "stale": stale is not None, "stale_reason": stale,
@@ -1257,6 +1749,8 @@ def project_platforms(p):
 def evaluate_selection(p, slot):
     if slot not in SLOTS:
         raise Fail(f"unknown slot {slot!r}; known: {', '.join(SLOTS)}")
+    if slot == "define":
+        raise Fail("the define slot is chosen by the project's method, not by selection (see `define methods`)")
     plats = project_platforms(p)
     prefs = (p.get("module_prefs") or {}).get(slot, [])
     rows, cands = [], []
@@ -1270,6 +1764,8 @@ def evaluate_selection(p, slot):
                 row["reasons"].append("slot mismatch")
                 continue
             structural = []
+            if m.get("disabled"):
+                structural.append("module disabled")
             if slot not in SLOT_CONTRACTS:
                 structural.append("contract not supported yet")
             common = [x for x in s["platforms"] if x in plats]
@@ -1337,6 +1833,8 @@ def cmd_module_prefer(args):
     p = find_project(args.project)
     if args.slot not in SLOTS:
         raise Fail(f"unknown slot {args.slot!r}; known: {', '.join(SLOTS)}")
+    if args.slot == "define":
+        raise Fail("the define slot is chosen with `new --method` / `config set default_method`, not with module prefs")
     m = get_module(args.name)
     if not any(s["slot"] == args.slot for s in m["manifest"]["slots"]):
         raise Fail(f"module {args.name!r} does not fill slot {args.slot!r}")
@@ -1553,7 +2051,8 @@ def module_run(args):
 
 
 MODULE_ACTIONS = {"add": cmd_module_add, "list": cmd_module_list, "remove": cmd_module_remove, "check": cmd_module_check,
-                  "select": cmd_module_select, "prefer": cmd_module_prefer, "run": cmd_module_run}
+                  "select": cmd_module_select, "prefer": cmd_module_prefer, "run": cmd_module_run,
+                  "disable": cmd_module_set_enabled, "enable": cmd_module_set_enabled}
 
 
 def cmd_module(args):
@@ -1584,9 +2083,12 @@ def build_context(cwd):
         plugins = []
     lines = []
     if project:
-        nxt = next_step(project) or "none"
-        lines.append(clip(f"Han project: {project.get('name')} ({project.get('kind')}, {project.get('lane')} lane, "
-                          f"phase {project.get('phase')}); next: {nxt}"))
+        nxt = effective_next(project)
+        nxt = nxt.get("text") if isinstance(nxt, dict) else None
+        stage = f", stage {project['stage']}" if project.get("stage") and project.get("phase") == "define" else ""
+        status = f"; status: {project['status_line']}" if project.get("status_line") else ""
+        lines.append(clip(f"Han project: {project.get('name')} ({project.get('kind')}, {project.get('method')} method, "
+                          f"{project.get('lane')} lane, phase {project.get('phase')}{stage}){status}; next: {nxt or 'none'}"))
         plugins = [p for p in plugins if project.get("kind") in p.get("kinds", [])]
     plugins = [p for p in plugins if isinstance(p, dict)]
     if plugins:
@@ -1648,7 +2150,8 @@ def build_parser():
     n = sub.add_parser("new")
     n.add_argument("--name", required=True)
     n.add_argument("--root", required=True)
-    n.add_argument("--lane", default="full")
+    n.add_argument("--method")
+    n.add_argument("--lane")
     n.add_argument("--language")
     n.set_defaults(fn=cmd_new)
 
@@ -1659,14 +2162,25 @@ def build_parser():
     w.set_defaults(fn=cmd_where)
 
     ph = sub.add_parser("phase")
-    ph.add_argument("--project", required=True)
-    ph.add_argument("--set", required=True)
+    ph.add_argument("--name", "--project", dest="name", required=True)
+    ph.add_argument("--to", required=True)
+    ph.add_argument("--approved", action="store_true")
     ph.set_defaults(fn=cmd_phase)
 
     ck = sub.add_parser("check")
-    ck.add_argument("--project", required=True)
-    ck.add_argument("--stage", required=True, choices=["brief", "spec", "build"])
+    ck.add_argument("--name", "--project", dest="name", required=True)
+    ck.add_argument("--to")
+    ck.add_argument("--stage", help="deprecated alias of --to")
     ck.set_defaults(fn=cmd_check)
+
+    df = sub.add_parser("define")
+    df.add_argument("action", choices=["report", "gate", "update", "guide", "methods"])
+    df.add_argument("--name")
+    df.add_argument("--to")
+    df.add_argument("--approved", action="store_true")
+    df.add_argument("--file")
+    df.add_argument("--which")
+    df.set_defaults(fn=cmd_define)
 
     pl = sub.add_parser("plugin")
     pl.add_argument("action", choices=["add", "remove", "list"])
@@ -1722,7 +2236,8 @@ def validate_args(args):
             raise Fail("--name is required", 2)
     if args.cmd == "module":
         need = {"add": ["path"], "remove": ["name"], "check": ["name"], "select": ["project", "slot"],
-                "prefer": ["project", "slot", "name"], "run": ["project", "slot", "platform"], "list": []}[args.action]
+                "prefer": ["project", "slot", "name"], "run": ["project", "slot", "platform"], "list": [],
+                "disable": ["name"], "enable": ["name"]}[args.action]
         missing = [f"--{k}" for k in need if not getattr(args, k)]
         if missing:
             raise Fail(f"{', '.join(missing)} required for module {args.action}", 2)

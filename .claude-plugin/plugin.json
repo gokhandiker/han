@@ -1,7 +1,7 @@
 {
   "name": "han",
-  "version": "0.2.0",
-  "description": "A steady workspace for building AI tools and plugins: idea to brief, spec, plan, tasks, build and review, with personal/work separation and generic plugin slots.",
+  "version": "0.3.0",
+  "description": "A steady workspace for building AI tools and plugins: a method-agnostic core (phases, gates, build, review) with pluggable define methods (spec-driven and quick built in), personal/work separation and generic plugin and module slots.",
   "author": {
     "name": "gokhandiker"
   },

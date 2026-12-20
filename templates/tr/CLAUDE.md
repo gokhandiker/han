@@ -1,11 +1,12 @@
 # {{name}} — proje kuralları
 
 Proje türü: {{kind}}
+Yöntem: {{method}} ({{lane}} hattı)
 
 ## Kodu değiştirmeden önce
-- Önce `han/brief.md`, `han/spec.md`, `han/plan.md` ve `han/tasks.md` dosyalarını oku (hızlı hat projelerinde şartname ve plan yoktur).
-- Şartnameye uy. Şartname, plan ve kod çelişirse ya da bir istek şartnameyi bozacaksa çelişkiyi bildir ve sor; sessizce ayrılma.
-- Her değişiklikten sonra belgeleri güncel tut: biten görevleri işaretle, kodun karar verdiği yerde şartname ve planı düzelt, `han/decisions.md` dosyasına ekle.
+- Önce proje belgelerini oku: {{docs}}.
+- Onlara uy. Belgeler ve kod çelişirse ya da bir istek belgeleri bozacaksa çelişkiyi bildir ve sor; sessizce ayrılma.
+- Her değişiklikten sonra belgeleri güncel tut: biten görevleri işaretle, kodun karar verdiği yerleri düzelt, kararları `{{decisions}}` dosyasına yaz.
 
 ## Türe özgü kurallar ({{kind}})
 <!-- Yalnız bu proje türü için geçen kurallar: kodun nereye itilebileceği, hangi verinin kullanılabileceği, adlandırma, lisans. -->

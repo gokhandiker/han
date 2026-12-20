@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "name": "quick",
+  "version": "0.1.0",
+  "summary": "The quick method: one scope file with a goal, acceptance items and tasks, approved once.",
+  "slots": [
+    {
+      "slot": "define",
+      "entry": {"type": "cli", "argv": ["python3", "${MODULE_ROOT}/tools/method.py", "{action}", "--project", "{project}", "--input", "{input}", "--output", "{output}"]},
+      "guides": {"idea": "${MODULE_ROOT}/guides/idea.md"},
+      "plugin_stages": ["idea"],
+      "lanes": ["standard"],
+      "default_lane": "standard",
+      "timeout_s": 60
+    }
+  ]
+}

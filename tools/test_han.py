@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -16,6 +17,115 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import han  # noqa: E402
 
 FIX = Path(__file__).resolve().parent / "fixtures"
+REPO = Path(__file__).resolve().parent.parent
+PY = os.path.basename(sys.executable)
+
+# A tiny define module: stages draft -> review -> approved, two tasks, state in han/fake.json. FAKE_MODE (env) breaks it.
+FAKE_DEFINE_PY = """\
+import json, os, sys, time
+action, project, inp, outp = sys.argv[1], sys.argv[3], sys.argv[5], sys.argv[7]
+mode = os.environ.get("FAKE_MODE", "")
+d = json.load(open(inp))
+st_path = os.path.join(project, "han", "fake.json")
+STAGES = ["draft", "review", "approved"]
+
+def load():
+    return json.load(open(st_path))
+
+def save(s):
+    json.dump(s, open(st_path, "w"))
+
+def done(res, code=0):
+    json.dump(res, open(outp, "w"))
+    sys.exit(code)
+
+if mode == "sleep":
+    time.sleep(30)
+if mode == "nowrite":
+    sys.exit(0)
+if mode == "junk":
+    open(outp, "w").write("not json")
+    sys.exit(0)
+if action == "scaffold":
+    if mode == "scaffold-fail":
+        done({"contract": "define-scaffold-result/v1", "status": "fail", "files": [], "stage": "draft",
+              "lane": d["lane"], "summary": "no thanks"}, 1)
+    os.makedirs(os.path.join(project, "han"), exist_ok=True)
+    save({"stage": "draft", "lane": d["lane"], "language": d["language"], "name": d["name"],
+          "tasks": [{"id": "T1", "done": False}, {"id": "T2", "done": False}], "decisions": [], "notes": []})
+    open(os.path.join(project, "han", "fake.md"), "w").write("# " + d["name"] + "\\n")
+    files = ["han/fake.json", "han/fake.md"] + (["../outside.txt"] if mode == "escape" else [])
+    done({"contract": "define-scaffold-result/v1", "status": "ok", "files": files, "stage": "draft", "lane": d["lane"],
+          "summary": "scaffolded"})
+s = load()
+if action == "report":
+    ready = s["stage"] == "approved"
+    tasks = [{"id": t["id"], "text": "do " + t["id"], "parallel": t["id"] == "T2", "refs": ["G1.1"], "done": t["done"],
+              "owns": []} for t in s["tasks"]]
+    n_done = sum(t["done"] for t in tasks)
+    rep = {"contract": "define-report/v1", "method": "fake", "stage": s["stage"], "stages": STAGES, "lane": s["lane"],
+           "ready": ready,
+           "gate": {"ok": ready, "errors": [] if ready else ["not approved yet"], "warnings": [], "open_items": len(tasks) - n_done},
+           "requirements": [{"id": "G1", "title": "Goal", "acceptance": [{"id": "G1.1", "text": "it works"}]}],
+           "tasks": tasks, "docs": {"how": "han/fake.md", "decisions": None, "all": ["han/fake.md"]},
+           "next": {"text": "Run /han:build", "command": "/han:build"} if ready else {"text": "Approve it", "command": "/han:idea"},
+           "status_line": f"{s['stage']}, {n_done}/{len(tasks)} tasks done"}
+    if mode == "badreport":
+        del rep["tasks"]
+    done(rep)
+if action == "gate":
+    to, ok_user = d["to"], d["approved_by_user"]
+    errors = []
+    if to in STAGES:
+        if to == "approved" and not ok_user and STAGES.index(s["stage"]) < 2:
+            errors.append("approval by the user is required")
+        else:
+            s["stage"] = to
+            save(s)
+    elif to == "build":
+        errors = [] if s["stage"] == "approved" else ["not approved yet"]
+    elif to == "done":
+        errors = [] if all(t["done"] for t in s["tasks"]) else ["tasks open"]
+    else:
+        errors = ["unknown target " + to]
+    done({"contract": "define-gate-result/v1", "ok": not errors, "errors": errors, "warnings": [], "stage": s["stage"]},
+         0 if not errors else 1)
+errors, applied = [], 0
+for a in d["actions"]:
+    if a["type"] in ("task_done", "task_reopen"):
+        t = next((x for x in s["tasks"] if x["id"] == a["id"]), None)
+        if t is None:
+            errors.append("unknown task " + a["id"])
+            continue
+        t["done"] = a["type"] == "task_done"
+    elif a["type"] == "decision":
+        s["decisions"].append(a["text"])
+    else:
+        s["notes"].append([a["doc"], a["text"]])
+    applied += 1
+save(s)
+done({"contract": "define-update-result/v1", "ok": not errors, "applied": applied, "errors": errors}, 1 if errors else 0)
+"""
+
+
+def fake_define_manifest(name="fake", **over):
+    slot = {"slot": "define",
+            "entry": {"type": "cli", "argv": [PY, "${MODULE_ROOT}/fake_define.py", "{action}", "--project", "{project}",
+                                              "--input", "{input}", "--output", "{output}"]},
+            "guides": {"idea": "${MODULE_ROOT}/guides/idea.md", "define": "${MODULE_ROOT}/guides/define.md"},
+            "lanes": ["standard", "quick"], "default_lane": "standard", "timeout_s": 60}
+    slot.update(over)
+    return {"schema": 1, "name": name, "version": "0.1.0", "summary": "A fake method.", "slots": [slot]}
+
+
+def write_fake_define(base, name="fake", **over):
+    d = Path(base) / name
+    (d / "guides").mkdir(parents=True, exist_ok=True)
+    (d / "fake_define.py").write_text(FAKE_DEFINE_PY)
+    (d / "guides" / "idea.md").write_text("Idea guide of " + name + "\n")
+    (d / "guides" / "define.md").write_text("Define guide of " + name + "\n")
+    (d / "han-module.json").write_text(json.dumps(fake_define_manifest(name, **over)))
+    return d
 
 
 class Base(unittest.TestCase):
@@ -25,10 +135,13 @@ class Base(unittest.TestCase):
         self.home = self.tmp / "home"
         self.roots = self.tmp / "roots"
         self.roots.mkdir()
-        env = mock.patch.dict(os.environ, {"HAN_HOME": str(self.home), "HAN_TODAY": "2026-01-02"})
+        (self.tmp / "no-builtins").mkdir()
+        env = mock.patch.dict(os.environ, {"HAN_HOME": str(self.home), "HAN_TODAY": "2026-01-02",
+                                           "PATH": os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")})
         env.start()
         self.addCleanup(env.stop)
-        for name, val in (("TEMPLATES_DIR", FIX / "templates"), ("DEFAULTS_DIR", FIX / "defaults")):
+        for name, val in (("TEMPLATES_DIR", FIX / "templates"), ("DEFAULTS_DIR", FIX / "defaults"),
+                          ("BUILTIN_MODULES_DIR", self.tmp / "no-builtins")):
             p = mock.patch.object(han, name, val)
             p.start()
             self.addCleanup(p.stop)
@@ -53,27 +166,32 @@ class Base(unittest.TestCase):
         ]
         (self.home / "config.json").write_text(json.dumps(cfg))
 
-    def make_project(self, name="demo", lane="full", lang="en", phase="idea", docs=("brief", "spec", "plan", "tasks"), kind="personal"):
+    def use_fake_method(self, name="fake", **over):
+        """Register the fake define module as a user module and make it the default method."""
+        if not (self.home / "config.json").exists():
+            self.init_with_roots()
+        d = write_fake_define(self.tmp / "mods", name, **over)
+        self.ok("module", "add", "--path", str(d))
+        self.ok("config", "set", "default_method", name)
+        return d
+
+    def make_project(self, name="demo", phase="define", kind="personal", method="fake", lane="standard", stage="draft", **extra):
+        """A registry entry with an (empty) project folder; no method documents."""
         if not (self.home / "projects.json").exists():
             self.init_with_roots()
         proj = self.tmp / "projs" / name
-        (proj / "han").mkdir(parents=True)
-        for d in docs:
-            shutil.copyfile(FIX / "docs" / lang / f"{d}.md", proj / "han" / f"{d}.md")
+        proj.mkdir(parents=True)
         projects = json.loads((self.home / "projects.json").read_text())
-        projects.append({"name": name, "path": str(proj), "root": kind, "kind": kind, "lane": lane, "phase": phase,
-                         "language": lang, "created": "2026-01-01", "updated": "2026-01-01"})
+        projects.append({"name": name, "path": str(proj), "root": kind, "kind": kind, "method": method, "lane": lane,
+                         "phase": phase, "stage": stage, "language": "en", "created": "2026-01-01", "updated": "2026-01-01", **extra})
         (self.home / "projects.json").write_text(json.dumps(projects))
         return proj
 
-    def edit(self, proj, fname, old, new):
-        p = proj / "han" / fname
-        text = p.read_text()
-        self.assertIn(old, text)
-        p.write_text(text.replace(old, new))
+    def entry(self, name="demo"):
+        return next(p for p in self.ok("list") if p["name"] == name)
 
     def phase_of(self, name):
-        return next(p["phase"] for p in self.ok("list") if p["name"] == name)
+        return self.entry(name)["phase"]
 
 
 class InitConfigRoots(Base):
@@ -143,59 +261,80 @@ class InitConfigRoots(Base):
 
 
 class NewProject(Base):
-    def test_full_lane_en(self):
-        self.init_with_roots()
+    def setUp(self):
+        super().setUp()
+        self.use_fake_method()
+
+    def git_email(self, d):
+        return subprocess.run(["git", "-C", str(d), "config", "--local", "user.email"], capture_output=True, text=True).stdout.strip()
+
+    def test_default_method_and_lane(self):
         r = self.ok("new", "--name", "my-tool", "--root", "personal")
         proj = Path(r["path"])
         self.assertEqual(proj, self.roots / "p" / "my-tool")
+        self.assertEqual((r["method"], r["lane"], r["phase"], r["stage"], r["language"], r["kind"]),
+                         ("fake", "standard", "define", "draft", "en", "personal"))
+        self.assertEqual(r["status_line"], "draft, 0/2 tasks done")
+        self.assertEqual(r["next"], {"text": "Approve it", "command": "/han:idea"})
+        self.assertEqual(r["docs"]["all"], ["han/fake.md", "han/decisions.md"])
+        self.assertEqual((r["docs"]["decisions"], r["docs"]["context"]), ("han/decisions.md", r["docs"]["all"]))
+        self.assertTrue((proj / "han" / "decisions.md").is_file())
         self.assertEqual(r["docs_dir"], str(proj / "han"))
-        for f in ("brief.md", "spec.md", "plan.md", "tasks.md", "decisions.md"):
-            self.assertTrue((proj / "han" / f).is_file(), f)
-        self.assertTrue((proj / "CLAUDE.md").is_file() and (proj / "README.md").is_file())
-        brief = (proj / "han" / "brief.md").read_text()
-        self.assertIn("# my-tool", brief)
-        self.assertIn("Date: 2026-01-02", brief)
-        self.assertIn("Kind: personal", brief)
-        self.assertNotIn("{{", brief)
+        self.assertEqual(sorted(r["guides"]), ["build", "define", "idea"])
+        self.assertIsNone(r["guides"]["build"])
+        self.assertTrue(r["guides"]["idea"].endswith("guides/idea.md"))
+        self.assertTrue((proj / "han" / "fake.md").is_file())
         self.assertTrue((proj / ".git").exists())
         head = subprocess.run(["git", "-C", str(proj), "symbolic-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
         self.assertEqual(head, "refs/heads/main")
-        self.assertEqual((r["phase"], r["lane"], r["language"]), ("idea", "full", "en"))
-        self.assertEqual(self.ok("list")[0]["next"], "/han:idea")
+        self.assertEqual(self.entry("my-tool")["next"], {"text": "Approve it", "command": "/han:idea"})
 
-    def test_fast_lane_tr(self):
-        self.init_with_roots()
-        r = self.ok("new", "--name", "hizli", "--root", "work", "--lane", "fast", "--language", "tr")
-        proj = Path(r["path"])
-        self.assertFalse((proj / "han" / "spec.md").exists())
-        self.assertFalse((proj / "han" / "plan.md").exists())
-        self.assertIn("## Sorun", (proj / "han" / "brief.md").read_text())
-        self.assertIn("(tr, work)", (proj / "CLAUDE.md").read_text())
-        self.assertEqual((r["kind"], r["lane"], r["language"]), ("work", "fast", "tr"))
+    def test_core_files_refer_to_the_docs_from_the_report(self):
+        proj = Path(self.ok("new", "--name", "a", "--root", "work", "--language", "tr")["path"])
+        text = (proj / "CLAUDE.md").read_text()
+        self.assertIn("(tr, work)", text)
+        self.assertIn("Method: fake, lane standard", text)
+        self.assertIn("Docs: `han/fake.md`", text)
+        self.assertTrue((proj / "README.md").is_file())
+        self.assertNotIn("{{", text + (proj / "README.md").read_text())
+        en = Path(self.ok("new", "--name", "b", "--root", "work")["path"])
+        self.assertIn("How: han/fake.md", (en / "CLAUDE.md").read_text())
+        self.assertIn("Decisions: han/decisions.md", (en / "CLAUDE.md").read_text())
+
+    def test_method_and_lane_options(self):
+        r = self.ok("new", "--name", "q", "--root", "personal", "--lane", "quick", "--method", "fake")
+        self.assertEqual(r["lane"], "quick")
+        self.assertEqual(self.run_han("new", "--name", "x", "--root", "personal", "--lane", "full")[0], 1)
+        code, _, err = self.run_han("new", "--name", "y", "--root", "personal", "--method", "nope")
+        self.assertEqual(code, 1)
+        self.assertIn("not registered", err)
+        self.assertFalse((self.roots / "p" / "y").exists())
+
+    def test_default_method_follows_config(self):
+        self.use_fake_method("other")
+        self.assertEqual(self.ok("config", "get", "default_method"), "other")
+        self.assertEqual(self.ok("new", "--name", "a", "--root", "personal")["method"], "other")
+        self.assertEqual(self.run_han("config", "set", "default_method", "nope")[0], 1)
+        self.assertEqual(self.ok("config", "get", "default_method"), "other")
 
     def test_language_defaults_from_config(self):
-        self.init_with_roots()
         self.ok("config", "set", "language", "tr")
         self.assertEqual(self.ok("new", "--name", "a", "--root", "personal")["language"], "tr")
 
     def test_git_email_policy(self):
-        self.init_with_roots()
         self.ok("config", "set", "policies.work.git_email", "me@corp.example")
         w = Path(self.ok("new", "--name", "w1", "--root", "work")["path"])
         p = Path(self.ok("new", "--name", "p1", "--root", "personal")["path"])
-        get = lambda d: subprocess.run(["git", "-C", str(d), "config", "--local", "user.email"], capture_output=True, text=True).stdout.strip()
-        self.assertEqual(get(w), "me@corp.example")
-        self.assertEqual(get(p), "")
+        self.assertEqual(self.git_email(w), "me@corp.example")
+        self.assertEqual(self.git_email(p), "")
 
     def test_name_collision(self):
-        self.init_with_roots()
         self.ok("new", "--name", "dup", "--root", "personal")
         code, _, err = self.run_han("new", "--name", "dup", "--root", "work")
         self.assertEqual(code, 1)
         self.assertIn("already exists", err)
 
     def test_non_empty_folder_refused(self):
-        self.init_with_roots()
         busy = self.roots / "p" / "busy"
         busy.mkdir(parents=True)
         (busy / "file.txt").write_text("x")
@@ -204,12 +343,10 @@ class NewProject(Base):
         self.assertEqual(self.ok("list"), [])
 
     def test_empty_existing_folder_allowed(self):
-        self.init_with_roots()
         (self.roots / "p" / "empty").mkdir(parents=True)
         self.ok("new", "--name", "empty", "--root", "personal")
 
     def test_path_escape_refused(self):
-        self.init_with_roots()
         outside = self.tmp / "outside"
         outside.mkdir()
         (self.roots / "p").mkdir()
@@ -220,213 +357,739 @@ class NewProject(Base):
             self.assertEqual(self.run_han("new", f"--name={bad}", "--root", "personal")[0], 1, bad)
 
     def test_unknown_root_and_bad_options(self):
-        self.init_with_roots()
         self.assertEqual(self.run_han("new", "--name", "a", "--root", "nope")[0], 1)
-        self.assertEqual(self.run_han("new", "--name", "a", "--root", "personal", "--lane", "x")[0], 1)
         self.assertEqual(self.run_han("new", "--name", "a", "--root", "personal", "--language", "de")[0], 1)
 
-    def test_missing_template_exits_2_and_creates_nothing(self):
-        self.init_with_roots()
+    def test_missing_core_template_exits_2_and_creates_nothing(self):
         with mock.patch.object(han, "TEMPLATES_DIR", self.tmp / "none"):
             self.assertEqual(self.run_han("new", "--name", "a", "--root", "personal")[0], 2)
         self.assertFalse((self.roots / "p" / "a").exists())
 
+    def test_scaffold_failure_cleans_up(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "scaffold-fail"}):
+            code, _, err = self.run_han("new", "--name", "a", "--root", "personal")
+        self.assertEqual(code, 1)
+        self.assertIn("no thanks", err)
+        self.assertFalse((self.roots / "p" / "a").exists())
+        self.assertEqual(self.ok("list"), [])
+
+    def test_scaffold_failure_in_existing_empty_folder_leaves_it_empty(self):
+        pre = self.roots / "p" / "pre"
+        pre.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "scaffold-fail"}):
+            self.assertEqual(self.run_han("new", "--name", "pre", "--root", "personal")[0], 1)
+        self.assertEqual(list(pre.iterdir()), [])
+
+    def test_scaffold_files_must_stay_inside_the_project(self):
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "escape"}):
+            code, _, err = self.run_han("new", "--name", "a", "--root", "personal")
+        self.assertEqual(code, 1)
+        self.assertIn("invalid output", err)
+        self.assertFalse((self.roots / "p" / "a").exists())
+
+    def test_broken_module_output_is_refused(self):
+        for mode, code in (("nowrite", 1), ("junk", 1), ("badreport", 1)):
+            with mock.patch.dict(os.environ, {"FAKE_MODE": mode}):
+                self.assertEqual(self.run_han("new", "--name", "a", "--root", "personal")[0], code, mode)
+            self.assertFalse((self.roots / "p" / "a").exists(), mode)
+
+    def test_disabled_or_missing_method_refused_for_new(self):
+        self.ok("module", "remove", "--name", "fake")
+        code, _, err = self.run_han("new", "--name", "a", "--root", "personal", "--method", "fake")
+        self.assertEqual(code, 1)
+        self.assertIn("not registered", err)
+
+    def test_method_kinds_are_enforced(self):
+        self.use_fake_method("workonly", kinds=["work"])
+        self.assertEqual(self.run_han("new", "--name", "a", "--root", "personal", "--method", "workonly")[0], 1)
+        self.ok("new", "--name", "b", "--root", "work", "--method", "workonly")
+
+    def test_new_writes_gitignore_once(self):
+        proj = Path(self.ok("new", "--name", "g", "--root", "personal")["path"])
+        lines = (proj / ".gitignore").read_text().splitlines()
+        for want in (".DS_Store", ".env", ".env.*", "*.pem", "*.key", "__pycache__/", "node_modules/", "build/", "dist/",
+                     ".venv/", "han/runs/"):
+            self.assertIn(want, lines)
+        pre = self.roots / "p" / "h"
+        pre.mkdir(parents=True)
+        self.ok("new", "--name", "h", "--root", "personal")
+        self.assertTrue((pre / ".gitignore").is_file())
+
+    def test_new_without_git_exits_2_and_cleans_up(self):
+        with mock.patch.object(han.subprocess, "run", side_effect=FileNotFoundError(2, "No such file", "git")):
+            code, _, err = self.run_han("new", "--name", "a", "--root", "personal")
+        self.assertEqual(code, 2)
+        self.assertIn("git", err)
+        self.assertFalse((self.roots / "p" / "a").exists())
+        self.assertEqual(self.ok("list"), [])
+
+    def test_scaffold_run_is_indexed_and_runs_folder_is_ignored(self):
+        proj = Path(self.ok("new", "--name", "a", "--root", "personal")["path"])
+        index = [json.loads(l) for l in (proj / "han" / "runs" / "index.jsonl").read_text().splitlines()]
+        self.assertEqual([(i["slot"], i["action"], i["status"]) for i in index], [("define", "scaffold", "ok")])
+        runs = [d.name for d in (proj / "han" / "runs").iterdir() if d.is_dir()]
+        self.assertTrue(all((proj / "han" / "runs" / r / n / "input.json").is_file()
+                            for r in runs for n in os.listdir(proj / "han" / "runs" / r)))
+
 
 class ListWhereNext(Base):
-    def test_next_per_phase(self):
-        self.make_project("a", phase="idea")
-        self.make_project("b", phase="brief-approved")
-        self.make_project("c", lane="fast", phase="brief-approved")
-        self.make_project("d", phase="spec-approved")
-        self.make_project("e", phase="building")
-        for n, ph in (("f", "done"), ("g", "parked"), ("h", "dropped")):
-            self.make_project(n, phase=ph)
+    def test_default_method_is_spec_without_config_key(self):
+        self.ok("init")
+        (self.home / "config.json").write_text('{"language": "en"}')
+        self.assertEqual(self.ok("config", "get", "default_method"), "spec")
+
+    def test_list_shows_cached_stage_status_and_next(self):
+        self.use_fake_method()
+        self.ok("new", "--name", "a", "--root", "personal")
+        e = self.entry("a")
+        self.assertEqual((e["phase"], e["stage"], e["method"], e["status_line"]),
+                         ("define", "draft", "fake", "draft, 0/2 tasks done"))
+        self.assertEqual(e["next"], {"text": "Approve it", "command": "/han:idea"})
+
+    def test_side_and_final_phases_override_next(self):
+        self.make_project("a", phase="parked")
+        self.make_project("b", phase="done")
+        self.make_project("c", phase="dropped")
         nxt = {p["name"]: p["next"] for p in self.ok("list")}
-        self.assertEqual(nxt, {"a": "/han:idea", "b": "/han:spec", "c": "/han:build", "d": "/han:build",
-                               "e": "/han:build", "f": None, "g": None, "h": None})
+        self.assertIn("--to resume", nxt["a"]["text"])
+        self.assertIsNone(nxt["a"]["command"])
+        self.assertIsNone(nxt["b"])
+        self.assertIsNone(nxt["c"])
 
     def test_where(self):
         proj = self.make_project("demo")
         (proj / "src" / "deep").mkdir(parents=True)
         self.assertEqual(self.ok("where", "--cwd", str(proj / "src" / "deep"))["name"], "demo")
-        self.assertEqual(self.ok("where", "--cwd", str(proj))["next"], "/han:idea")
+        self.assertEqual(self.ok("where", "--cwd", str(proj))["phase"], "define")
         self.assertIsNone(self.ok("where", "--cwd", str(self.tmp)))
         self.assertIsNone(self.ok("where", "--cwd", str(proj) + "-other"))
 
+    def test_entries_from_before_methods_are_migrated_in_memory(self):
+        self.init_with_roots()
+        base = {"path": str(self.tmp / "x"), "root": "personal", "kind": "personal", "language": "en", "created": "a", "updated": "a"}
+        old = [{**base, "name": "a", "lane": "full", "phase": "spec-approved"},
+               {**base, "name": "b", "lane": "fast", "phase": "idea"},
+               {**base, "name": "c", "lane": "full", "phase": "building"},
+               {**base, "name": "d", "lane": "full", "phase": "parked"}]
+        (self.home / "projects.json").write_text(json.dumps(old))
+        got = {p["name"]: p for p in self.ok("list")}
+        self.assertEqual([(got[n]["method"], got[n]["phase"], got[n].get("stage"), got[n]["lane"]) for n in "abcd"],
+                         [("spec", "define", "spec-approved", "standard"), ("spec", "define", "idea", "fast"),
+                          ("spec", "building", None, "standard"), ("spec", "parked", None, "standard")])
+        self.assertEqual(json.loads((self.home / "projects.json").read_text())[0]["phase"], "spec-approved")
 
-class Phase(Base):
-    def test_forward_skip_refused(self):
-        self.make_project()
-        code, _, err = self.run_han("phase", "--project", "demo", "--set", "building")
+
+class Lifecycle(Base):
+    def setUp(self):
+        super().setUp()
+        self.use_fake_method()
+        self.ok("new", "--name", "demo", "--root", "personal")
+        self.proj = self.roots / "p" / "demo"
+
+    def phase(self, to, *extra, name="demo"):
+        return self.run_han("phase", "--name", name, "--to", to, *extra)
+
+    def tasks_done(self, *ids, undo=False):
+        f = self.tmp / "actions.json"
+        f.write_text(json.dumps([{"type": "task_reopen" if undo else "task_done", "id": i} for i in ids]))
+        return self.ok("define", "update", "--name", "demo", "--file", str(f))
+
+    def reach_building(self):
+        self.ok("phase", "--name", "demo", "--to", "define:review")
+        self.ok("phase", "--name", "demo", "--to", "define:approved", "--approved")
+        return self.ok("phase", "--name", "demo", "--to", "building")
+
+    def test_stage_moves_are_the_modules_and_need_approval_where_it_says(self):
+        r = self.ok("phase", "--name", "demo", "--to", "define:review")
+        self.assertEqual((r["phase"], r["stage"], r["updated"]), ("define", "review", "2026-01-02"))
+        code, _, err = self.phase("define:approved")
         self.assertEqual(code, 1)
-        self.assertIn("skip", err)
-        self.assertEqual(self.phase_of("demo"), "idea")
+        self.assertIn("approval by the user is required", err)
+        self.assertEqual(self.entry()["stage"], "review")
+        r = self.ok("phase", "--name", "demo", "--to", "define:approved", "--approved")
+        self.assertEqual((r["stage"], r["next"]), ("approved", {"text": "Run /han:build", "command": "/han:build"}))
 
-    def test_full_progression_with_gates(self):
-        self.make_project()
-        self.ok("phase", "--project", "demo", "--set", "brief-approved")
-        r = self.ok("phase", "--project", "demo", "--set", "spec-approved")
-        self.assertEqual((r["phase"], r["updated"]), ("spec-approved", "2026-01-02"))
-        proj = self.tmp / "projs" / "demo"
-        self.ok("phase", "--project", "demo", "--set", "building")
-        self.assertEqual(self.run_han("phase", "--project", "demo", "--set", "done")[0], 1)
-        p = proj / "han" / "tasks.md"
-        p.write_text(p.read_text().replace("- [ ]", "- [x]"))
-        self.ok("phase", "--project", "demo", "--set", "done")
-
-    def test_gate_blocks_when_check_fails(self):
-        proj = self.make_project(phase="brief-approved")
-        self.edit(proj, "spec.md", "- WHEN a user runs it THEN it greets", "no scenario")
-        code, _, err = self.run_han("phase", "--project", "demo", "--set", "spec-approved")
+    def test_cannot_skip_stages_or_name_unknown_ones(self):
+        code, _, err = self.phase("define:approved", "--approved")
         self.assertEqual(code, 1)
-        self.assertIn("R1", err)
-        self.assertEqual(self.phase_of("demo"), "brief-approved")
+        self.assertIn("skip review", err)
+        self.assertEqual(self.entry()["stage"], "draft")
+        code, _, err = self.phase("define:nope")
+        self.assertEqual(code, 1)
+        self.assertIn("stages: draft, review, approved", err)
 
-    def test_building_gate_blocks_on_question(self):
-        proj = self.make_project(phase="spec-approved")
-        self.edit(proj, "plan.md", "## Approach\nText.", "## Approach\n[QUESTION] which db?")
-        self.assertEqual(self.run_han("phase", "--project", "demo", "--set", "building")[0], 1)
+    def test_building_needs_ready(self):
+        code, _, err = self.phase("building")
+        self.assertEqual(code, 1)
+        self.assertIn("not ready", err)
+        self.assertIn("not approved yet", err)
+        self.assertEqual(self.phase_of("demo"), "define")
+        r = self.reach_building()
+        self.assertEqual((r["phase"], r["stage"]), ("building", "approved"))
 
-    def test_backward_and_side_phases_allowed(self):
-        self.make_project(phase="building")
-        self.ok("phase", "--project", "demo", "--set", "idea")
-        self.ok("phase", "--project", "demo", "--set", "parked")
-        self.ok("phase", "--project", "demo", "--set", "brief-approved")
-        self.ok("phase", "--project", "demo", "--set", "dropped")
-        self.ok("phase", "--project", "demo", "--set", "dropped")
+    def test_done_needs_every_task_done(self):
+        self.reach_building()
+        code, _, err = self.phase("done")
+        self.assertEqual(code, 1)
+        self.assertIn("2 open task(s): T1, T2", err)
+        self.tasks_done("T1")
+        self.assertEqual(self.phase("done")[0], 1)
+        self.tasks_done("T2")
+        r = self.ok("phase", "--name", "demo", "--to", "done")
+        self.assertEqual(r["phase"], "done")
+        self.assertIsNone(self.entry()["next"])
+        self.assertEqual(self.entry()["status_line"], "approved, 2/2 tasks done")
 
-    def test_resume_from_parked_cannot_skip(self):
-        self.make_project(phase="parked")
-        self.assertEqual(self.run_han("phase", "--project", "demo", "--set", "building")[0], 1)
+    def test_done_asks_the_module_gate_too(self):
+        self.reach_building()
+        self.tasks_done("T1", "T2")
+        real = han.define_gate
 
-    def test_fast_lane_skips_spec_phase(self):
-        self.make_project("f", lane="fast", phase="brief-approved", docs=("brief", "tasks"))
-        self.assertEqual(self.run_han("phase", "--project", "f", "--set", "spec-approved")[0], 1)
-        self.ok("phase", "--project", "f", "--set", "building")
+        def refusing(p, mod, entry, to, approved):
+            if to == "done":
+                return {"ok": False, "errors": ["module says no"], "warnings": [], "stage": "approved"}
+            return real(p, mod, entry, to, approved)
 
-    def test_unknown_phase_and_project(self):
-        self.make_project()
-        self.assertEqual(self.run_han("phase", "--project", "demo", "--set", "weird")[0], 1)
-        self.assertEqual(self.run_han("phase", "--project", "nope", "--set", "idea")[0], 1)
+        with mock.patch.object(han, "define_gate", refusing):
+            code, _, err = self.phase("done")
+        self.assertEqual(code, 1)
+        self.assertIn("module says no", err)
+        self.assertEqual(self.phase_of("demo"), "building")
+
+    def test_done_requires_building_first(self):
+        self.ok("phase", "--name", "demo", "--to", "define:review")
+        self.ok("phase", "--name", "demo", "--to", "define:approved", "--approved")
+        self.tasks_done("T1", "T2")
+        code, _, err = self.phase("done")
+        self.assertEqual(code, 1)
+        self.assertIn("set building first", err)
+
+    def test_backward_from_building_into_define(self):
+        self.reach_building()
+        r = self.ok("phase", "--name", "demo", "--to", "define:draft")
+        self.assertEqual((r["phase"], r["stage"]), ("define", "draft"))
+        self.assertEqual(self.phase("building")[0], 1)
+
+    def test_park_and_resume_restore_the_phase_left(self):
+        self.reach_building()
+        r = self.ok("phase", "--name", "demo", "--to", "parked")
+        self.assertEqual(r["phase"], "parked")
+        self.assertEqual(self.phase("parked")[0], 1)
+        self.assertEqual(self.phase("building")[0], 1)
+        self.assertEqual(self.phase("define:draft")[0], 1)
+        r = self.ok("phase", "--name", "demo", "--to", "resume")
+        self.assertEqual((r["phase"], r["stage"]), ("building", "approved"))
+        self.assertNotIn("parked_from", r)
+        self.assertEqual(self.phase("resume")[0], 1)
+
+    def test_resume_a_project_parked_in_define(self):
+        self.ok("phase", "--name", "demo", "--to", "parked")
+        self.assertEqual(self.ok("phase", "--name", "demo", "--to", "resume")["phase"], "define")
+
+    def test_dropped_and_done_are_final(self):
+        self.ok("phase", "--name", "demo", "--to", "parked")
+        self.ok("phase", "--name", "demo", "--to", "dropped")
+        for to in ("resume", "parked", "dropped", "define:draft", "building", "done"):
+            self.assertEqual(self.phase(to)[0], 1, to)
+        self.make_project("fin", phase="done")
+        self.assertEqual(self.phase("parked", name="fin")[0], 1)
+
+    def test_side_phases_work_without_the_method_module(self):
+        self.ok("module", "remove", "--name", "fake")
+        self.ok("phase", "--name", "demo", "--to", "parked")
+        self.ok("phase", "--name", "demo", "--to", "resume")
+        self.ok("phase", "--name", "demo", "--to", "dropped")
+
+    def test_invalid_targets_and_projects(self):
+        for bad in ("weird", "define", "define:", "building:x", "idea", ""):
+            self.assertEqual(self.phase(bad)[0], 1, bad)
+        self.assertEqual(self.phase("parked", name="nope")[0], 1)
+        self.assertEqual(self.phase("parked", name="../x")[0], 1)
+        self.assertEqual(self.phase_of("demo"), "define")
+
+    def test_project_alias_flag_still_works(self):
+        self.ok("phase", "--project", "demo", "--to", "parked")
+
+    def test_missing_method_module_refuses_with_hint(self):
+        self.ok("module", "remove", "--name", "fake")
+        code, _, err = self.phase("define:review")
+        self.assertEqual(code, 3)
+        self.assertIn("not registered", err)
+
+    def test_module_failure_modes_are_not_a_pass(self):
+        for mode, code in (("nowrite", 1), ("junk", 1), ("badreport", 1)):
+            with mock.patch.dict(os.environ, {"FAKE_MODE": mode}):
+                self.assertEqual(self.phase("define:review")[0], code, mode)
+        self.assertEqual(self.entry()["stage"], "draft")
+
+    def test_module_timeout_is_blocked(self):
+        d = self.tmp / "mods" / "fake"
+        m = json.loads((d / "han-module.json").read_text())
+        m["slots"][0]["timeout_s"] = 1
+        (d / "han-module.json").write_text(json.dumps(m))
+        self.ok("module", "add", "--path", str(d))
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "sleep"}), mock.patch.object(han, "KILL_GRACE_S", 1):
+            code, _, err = self.phase("define:review")
+        self.assertEqual(code, 3)
+        self.assertIn("timed out", err)
+
+    def test_gate_runs_are_indexed_but_reports_are_not(self):
+        self.ok("phase", "--name", "demo", "--to", "define:review")
+        index = [json.loads(l) for l in (self.proj / "han" / "runs" / "index.jsonl").read_text().splitlines()]
+        self.assertEqual([i["action"] for i in index], ["scaffold", "gate"])
+        run = Path(index[1]["run_dir"])
+        self.assertEqual(run.name, "define-gate")
+        self.assertEqual(json.loads((run / "input.json").read_text())["to"], "review")
+        self.assertTrue((run / "output.json").is_file())
 
 
 class Check(Base):
-    def check(self, stage="build", name="demo"):
-        code, o, _ = self.run_han("check", "--project", name, "--stage", stage)
+    def setUp(self):
+        super().setUp()
+        self.use_fake_method()
+        self.ok("new", "--name", "demo", "--root", "personal")
+
+    def test_check_without_to_prints_the_report_gate(self):
+        code, o, _ = self.run_han("check", "--name", "demo")
+        r = json.loads(o)
+        self.assertEqual(code, 1)
+        self.assertEqual((r["ok"], r["to"], r["stage"], r["errors"], r["open_items"], r["open_tasks"]),
+                         (False, None, "draft", ["not approved yet"], 2, 2))
+
+    def test_check_to(self):
+        code, o, _ = self.run_han("check", "--name", "demo", "--to", "approved")
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(o)["errors"], ["approval by the user is required"])
+        self.assertEqual(self.entry()["stage"], "draft")
+        code, o, _ = self.run_han("check", "--name", "demo", "--to", "review")
+        self.assertEqual((code, json.loads(o)["stage"]), (0, "review"))
+        self.assertEqual(self.entry()["stage"], "review")
+
+    def test_stage_is_a_deprecated_alias_of_to(self):
+        code, o, e = self.run_han("check", "--name", "demo", "--stage", "review")
+        self.assertEqual(code, 0)
+        self.assertEqual((json.loads(o)["to"], json.loads(o)["stage"]), ("review", "review"))
+        self.assertIn("deprecated", e)
+        code, o, _ = self.run_han("check", "--name", "demo", "--stage", "build")
+        self.assertEqual((code, json.loads(o)["to"]), (1, "build"))
+
+    def test_to_wins_over_stage_and_project_flag_is_an_alias(self):
+        code, o, _ = self.run_han("check", "--project", "demo", "--to", "review", "--stage", "build")
+        self.assertEqual((code, json.loads(o)["to"]), (0, "review"))
+
+    def test_invalid_project_name_and_unknown_project(self):
+        self.assertEqual(self.run_han("check", "--name", "../x")[0], 1)
+        self.assertEqual(self.run_han("check", "--name", "nope")[0], 1)
+
+
+class DefineCommands(Base):
+    def setUp(self):
+        super().setUp()
+        self.use_fake_method()
+        self.ok("new", "--name", "demo", "--root", "personal")
+        self.proj = self.roots / "p" / "demo"
+
+    def update(self, actions):
+        f = self.tmp / "actions.json"
+        f.write_text(json.dumps(actions))
+        return self.run_han("define", "update", "--name", "demo", "--file", str(f))
+
+    def test_report_prints_and_caches(self):
+        r = self.ok("define", "report", "--name", "demo")
+        self.assertEqual((r["contract"], r["method"], r["stage"]), ("define-report/v1", "fake", "draft"))
+        self.assertEqual(self.entry()["status_line"], "draft, 0/2 tasks done")
+
+    def test_gate_wrapper_prints_result_and_mirrors_stage(self):
+        code, o, _ = self.run_han("define", "gate", "--name", "demo", "--to", "approved")
+        self.assertEqual((code, json.loads(o)["ok"]), (1, False))
+        code, o, _ = self.run_han("define", "gate", "--name", "demo", "--to", "review")
+        self.assertEqual((code, json.loads(o)["stage"]), (0, "review"))
+        self.assertEqual(self.entry()["stage"], "review")
+        code, o, _ = self.run_han("define", "gate", "--name", "demo", "--to", "approved", "--approved")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.run_han("define", "gate", "--name", "demo")[0], 2)
+
+    def test_update_applies_and_refreshes_the_cache(self):
+        code, o, _ = self.update({"actions": [{"type": "task_done", "id": "T1"}, {"type": "decision", "text": "use X"},
+                                              {"type": "note", "doc": "han/fake.md", "text": "hi"}]})
+        self.assertEqual((code, json.loads(o)), (0, {"contract": "define-update-result/v1", "ok": True, "applied": 3, "errors": []}))
+        self.assertEqual(self.entry()["status_line"], "draft, 1/2 tasks done")
+        state = json.loads((self.proj / "han" / "fake.json").read_text())
+        self.assertEqual((state["decisions"], state["notes"]), ([], [["han/fake.md", "hi"]]))
+        self.assertIn("## 2026-01-02 - use X\nuse X\n", (self.proj / "han" / "decisions.md").read_text())
+        index = [json.loads(l)["action"] for l in (self.proj / "han" / "runs" / "index.jsonl").read_text().splitlines()]
+        self.assertEqual(index, ["scaffold", "update"])
+
+    def test_update_errors_exit_1_and_bad_input_exit_1_or_2(self):
+        code, o, _ = self.update([{"type": "task_done", "id": "T9"}])
+        self.assertEqual((code, json.loads(o)["ok"]), (1, False))
+        self.assertEqual(self.update([{"type": "nope"}])[0], 1)
+        self.assertEqual(self.update({"x": 1})[0], 1)
+        self.assertEqual(self.run_han("define", "update", "--name", "demo")[0], 2)
+        self.assertEqual(self.run_han("define", "report")[0], 2)
+
+    def test_guide_prints_the_method_guide(self):
+        r = self.ok("define", "guide", "--name", "demo", "--which", "define")
+        self.assertEqual((r["method"], r["which"], r["content"]), ("fake", "define", "Define guide of fake\n"))
+        self.assertTrue(Path(r["path"]).is_absolute())
+        self.assertEqual(self.ok("define", "guide", "--name", "demo")["content"], "Idea guide of fake\n")
+        self.assertEqual(self.run_han("define", "guide", "--name", "demo", "--which", "x")[0], 2)
+
+    def test_guide_missing_define_guide(self):
+        self.use_fake_method("ideaonly", guides={"idea": "${MODULE_ROOT}/guides/idea.md"})
+        self.ok("new", "--name", "io", "--root", "personal")
+        code, o, _ = self.run_han("define", "guide", "--name", "io", "--which", "define")
+        self.assertEqual((code, json.loads(o)["path"]), (1, None))
+
+    def test_methods_lists_define_modules(self):
+        rows = self.ok("define", "methods")
+        self.assertEqual([(r["name"], r["builtin"], r["default"], r["lanes"], r["default_lane"]) for r in rows],
+                         [("fake", False, True, ["standard", "quick"], "standard")])
+
+
+class DefineManifest(Base):
+    def add(self, mutate=None, name="fake"):
+        d = write_fake_define(self.tmp / "mods", name)
+        m = json.loads((d / "han-module.json").read_text())
+        if mutate:
+            mutate(m)
+        (d / "han-module.json").write_text(json.dumps(m))
+        self.ok("init")
+        return self.run_han("module", "add", "--path", str(d))
+
+    def bad(self, mutate, expect):
+        code, _, err = self.add(mutate)
+        self.assertEqual(code, 1, err)
+        self.assertIn(expect, err)
+
+    def test_valid_define_module_gets_defaults(self):
+        code, o, e = self.add(lambda m: m["slots"][0].pop("lanes") and m["slots"][0].pop("default_lane"))
+        self.assertEqual(code, 0, e)
+        stored = json.loads((self.home / "modules.json").read_text())[0]["manifest"]["slots"][0]
+        self.assertEqual((stored["lanes"], stored["default_lane"], stored["kinds"]), (["standard"], "standard", ["personal", "work"]))
+        self.assertEqual(json.loads(o)["slots"][0]["slot"], "define")
+
+    def test_default_timeout_for_define_is_short(self):
+        self.add(lambda m: m["slots"][0].pop("timeout_s"))
+        self.assertEqual(json.loads((self.home / "modules.json").read_text())[0]["manifest"]["slots"][0]["timeout_s"], 60)
+
+    def test_invalid_define_entries(self):
+        self.bad(lambda m: m["slots"][0].update(platforms=["android"]), "platforms must be absent")
+        self.bad(lambda m: m["slots"][0]["entry"]["argv"].append("{other}"), "unknown placeholder {other}")
+        self.bad(lambda m: m["slots"][0].update(guides={"define": "${MODULE_ROOT}/guides/define.md"}), "guides must be an object")
+        self.bad(lambda m: m["slots"][0].update(guides={"idea": "guides/idea.md"}), "guides.idea must start with")
+        self.bad(lambda m: m["slots"][0].update(guides={"idea": "${MODULE_ROOT}/../x.md"}), "plain path inside the module root")
+        self.bad(lambda m: m["slots"][0].update(guides={"idea": "${MODULE_ROOT}/guides/idea.md", "other": "${MODULE_ROOT}/a"}),
+                 "unknown key 'other'")
+        self.bad(lambda m: m["slots"][0].update(guides={"idea": "${MODULE_ROOT}/guides/nope.md"}), "not found")
+        self.bad(lambda m: m["slots"][0].update(lanes=[]), "lanes must be")
+        self.bad(lambda m: m["slots"][0].update(lanes=["a", "a"]), "lanes must be")
+        self.bad(lambda m: m["slots"][0].update(lanes=["Bad Lane"]), "lanes must be")
+        self.bad(lambda m: m["slots"][0].update(default_lane="other"), "default_lane must be one of lanes")
+        self.bad(lambda m: m["slots"].append(dict(m["slots"][0])), "slot define is already declared")
+
+    def test_define_only_keys_are_unknown_on_other_slots(self):
+        def mutate(m):
+            m["slots"][0].update(slot="build.verify", platforms=["android"])
+        self.bad(mutate, "unknown key 'guides'")
+
+    def test_define_placeholders_are_invalid_outside_define(self):
+        def mutate(m):
+            s = m["slots"][0]
+            for k in ("guides", "lanes", "default_lane"):
+                s.pop(k)
+            s.update(slot="build.verify", platforms=["android"])
+        self.bad(mutate, "unknown placeholder {action}")
+
+    def test_guide_symlink_escaping_the_module_is_refused(self):
+        d = write_fake_define(self.tmp / "mods", "fake")
+        secret = self.tmp / "secret.md"
+        secret.write_text("x")
+        (d / "guides" / "idea.md").unlink()
+        os.symlink(secret, d / "guides" / "idea.md")
+        self.ok("init")
+        code, _, err = self.run_han("module", "add", "--path", str(d))
+        self.assertEqual(code, 1)
+        self.assertIn("outside the module root", err)
+
+    def test_module_check_flags_a_removed_guide(self):
+        self.add()
+        self.assertEqual(self.run_han("module", "check", "--name", "fake")[0], 0)
+        (self.tmp / "mods" / "fake" / "guides" / "idea.md").unlink()
+        code, o, _ = self.run_han("module", "check", "--name", "fake")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("not found" in e for e in json.loads(o)["errors"]))
+
+    def test_define_cannot_be_selected_or_run_as_a_build_slot(self):
+        self.add()
+        self.make_project("a")
+        self.assertEqual(self.run_han("module", "select", "--project", "a", "--slot", "define")[0], 1)
+        self.assertEqual(self.run_han("module", "run", "--project", "a", "--slot", "define", "--platform", "cli")[0], 1)
+        self.assertEqual(self.run_han("module", "prefer", "--project", "a", "--slot", "define", "--name", "fake")[0], 1)
+
+
+class DefineContracts(Base):
+    P = "/abs/project"
+    SAMPLES = {
+        "define-scaffold/v1": {"contract": "define-scaffold/v1", "project": P, "name": "demo", "language": "en",
+                                "lane": "standard", "kind": "personal"},
+        "define-scaffold-result/v1": {"contract": "define-scaffold-result/v1", "status": "ok", "files": ["han/a.md"],
+                                      "stage": "idea", "lane": "standard", "summary": "ok"},
+        "define-report-request/v1": {"contract": "define-report-request/v1", "project": P},
+        "define-report/v1": {
+            "contract": "define-report/v1", "method": "spec", "stage": "spec-approved", "stages": ["idea", "spec-approved"],
+            "lane": "standard", "ready": True,
+            "gate": {"ok": True, "errors": [], "warnings": [], "open_items": 0},
+            "requirements": [{"id": "R1", "title": "t", "acceptance": [{"id": "R1.1", "text": "WHEN a THEN b"}]}],
+            "tasks": [{"id": "T1", "text": "x", "parallel": True, "refs": ["R1"], "done": False, "owns": ["src/x.py"]}],
+            "docs": {"how": "han/plan.md", "decisions": "han/decisions.md", "all": ["han/plan.md", "han/decisions.md"]},
+            "next": {"text": "Run /han:build", "command": "/han:build"}, "status_line": "spec approved, 0/1 tasks done"},
+        "define-gate/v1": {"contract": "define-gate/v1", "project": P, "to": "build", "approved_by_user": False},
+        "define-gate-result/v1": {"contract": "define-gate-result/v1", "ok": False, "errors": ["e"], "warnings": [], "stage": "idea"},
+        "define-update/v1": {"contract": "define-update/v1", "project": P, "actions": [
+            {"type": "task_done", "id": "T1"}, {"type": "task_reopen", "id": "T1"}, {"type": "decision", "text": "d"},
+            {"type": "note", "doc": "han/a.md", "text": "n"}]},
+        "define-update-result/v1": {"contract": "define-update-result/v1", "ok": True, "applied": 4, "errors": []},
+    }
+
+    def validate(self, name, obj):
+        f = self.tmp / "c.json"
+        f.write_text(json.dumps(obj))
+        code, o, _ = self.run_han("contract", "validate", "--contract", name, "--file", str(f))
         return code, json.loads(o)
 
-    def test_all_pass_both_languages(self):
-        for lang in ("en", "tr"):
-            self.make_project(f"p-{lang}", lang=lang)
-            for stage in ("brief", "spec", "build"):
-                code, res = self.check(stage, f"p-{lang}")
-                self.assertEqual((code, res["ok"], res["errors"]), (0, True, []), f"{lang} {stage}")
-            self.assertEqual(self.check("build", f"p-{lang}")[1]["open_tasks"], 2)
+    def mutated(self, name, mutate):
+        obj = json.loads(json.dumps(self.SAMPLES[name]))
+        mutate(obj)
+        return obj
 
-    def test_language_comes_from_project_not_files(self):
-        self.make_project("x", lang="en")
-        shutil.copyfile(FIX / "docs" / "tr" / "brief.md", self.tmp / "projs" / "x" / "han" / "brief.md")
-        code, res = self.check("brief", "x")
+    def test_valid_samples(self):
+        for name, obj in self.SAMPLES.items():
+            code, res = self.validate(name, obj)
+            self.assertEqual((code, res["errors"]), (0, []), name)
+
+    def test_all_define_contracts_are_known(self):
+        self.assertEqual(sorted(self.SAMPLES), sorted(c for c in han.CONTRACTS if c.startswith("define-")))
+
+    def expect(self, name, mutate, fragment):
+        code, res = self.validate(name, self.mutated(name, mutate))
+        self.assertEqual(code, 1, fragment)
+        self.assertTrue(any(fragment in e for e in res["errors"]), (fragment, res["errors"]))
+
+    def test_invalid_scaffold_pair(self):
+        n = "define-scaffold/v1"
+        self.expect(n, lambda o: o.update(project="rel"), "project")
+        self.expect(n, lambda o: o.update(name="Bad"), "name")
+        self.expect(n, lambda o: o.update(language="de"), "language")
+        self.expect(n, lambda o: o.update(lane=""), "lane")
+        self.expect(n, lambda o: o.update(kind="team"), "kind")
+        self.expect(n, lambda o: o.update(contract="x/v1"), "contract must be")
+        r = "define-scaffold-result/v1"
+        self.expect(r, lambda o: o.update(status="pass"), "status")
+        self.expect(r, lambda o: o.update(files=["/etc/passwd"]), "files[0]")
+        self.expect(r, lambda o: o.update(files=["../x"]), "files[0]")
+        self.expect(r, lambda o: o.update(files="a"), "files")
+        self.expect(r, lambda o: o.update(stage=""), "stage")
+        self.expect(r, lambda o: o.pop("summary"), "summary")
+
+    def test_scaffold_result_files_must_exist_when_a_project_is_known(self):
+        obj = self.SAMPLES["define-scaffold-result/v1"]
+        self.assertEqual(han.validate_contract("define-scaffold-result/v1", obj, project=str(self.tmp)),
+                         ["files[0] does not exist"])
+        (self.tmp / "han").mkdir()
+        (self.tmp / "han" / "a.md").write_text("x")
+        self.assertEqual(han.validate_contract("define-scaffold-result/v1", obj, project=str(self.tmp)), [])
+        os.symlink(self.tmp.parent, self.tmp / "link")
+        obj2 = {**obj, "files": ["link/anything"]}
+        self.assertTrue(han.validate_contract("define-scaffold-result/v1", obj2, project=str(self.tmp)))
+
+    def test_invalid_report(self):
+        n = "define-report/v1"
+        self.expect(n, lambda o: o.update(stage="nope"), "stage must be one of stages")
+        self.expect(n, lambda o: o.update(stages=[]), "stages")
+        self.expect(n, lambda o: o.update(ready="yes"), "ready")
+        self.expect(n, lambda o: o["gate"].update(ok=None), "gate.ok")
+        self.expect(n, lambda o: o["gate"].update(errors="x"), "gate.errors")
+        self.expect(n, lambda o: o["gate"].update(open_items=-1), "gate.open_items")
+        self.expect(n, lambda o: o.update(requirements=[]), "ready needs at least one requirement")
+        self.expect(n, lambda o: o["requirements"][0].update(acceptance=[]), "acceptance")
+        self.expect(n, lambda o: o["requirements"][0]["acceptance"][0].pop("id"), "acceptance[0]")
+        self.expect(n, lambda o: o["requirements"].append(dict(o["requirements"][0])), "duplicate id R1")
+        self.expect(n, lambda o: o["gate"].update(ok=False, errors=["e"]), "ready cannot be true")
+        self.expect(n, lambda o: o["tasks"][0].update(done="no"), "tasks[0].done")
+        self.expect(n, lambda o: o["tasks"][0].update(owns="x"), "tasks[0].owns")
+        self.expect(n, lambda o: o["tasks"].append(dict(o["tasks"][0])), "duplicate id T1")
+        self.expect(n, lambda o: o["docs"].update(how="/abs/plan.md"), "docs.how")
+        self.expect(n, lambda o: o["docs"].update(decisions="../x.md"), "docs.decisions")
+        self.expect(n, lambda o: o["docs"].update(all=["han/../../x"]), "docs.all[0]")
+        self.expect(n, lambda o: o.update(next={"command": "/x"}), "next")
+        self.expect(n, lambda o: o.pop("status_line"), "status_line")
+        self.expect(n, lambda o: o.pop("method"), "method")
+
+    def test_report_with_no_requirements_is_fine_when_not_ready(self):
+        obj = self.mutated("define-report/v1", lambda o: o.update(ready=False, requirements=[], next=None,
+                                                                   docs={"how": None, "decisions": None, "all": []}))
+        self.assertEqual(han.validate_contract("define-report/v1", obj), [])
+
+    def test_invalid_gate_and_update_pairs(self):
+        self.expect("define-gate/v1", lambda o: o.update(to=""), "to")
+        self.expect("define-gate/v1", lambda o: o.update(approved_by_user="yes"), "approved_by_user")
+        self.expect("define-gate-result/v1", lambda o: o.update(errors=[]), "ok false needs")
+        self.expect("define-gate-result/v1", lambda o: o.update(stage=""), "stage")
+        self.expect("define-gate-result/v1", lambda o: o.update(ok="no"), "ok")
+        self.expect("define-update/v1", lambda o: o.update(actions="x"), "actions")
+        self.expect("define-update/v1", lambda o: o["actions"].append({"type": "wipe"}), "actions[4].type")
+        self.expect("define-update/v1", lambda o: o["actions"][0].pop("id"), "actions[0].id")
+        self.expect("define-update/v1", lambda o: o["actions"][2].update(text=" "), "actions[2].text")
+        self.expect("define-update/v1", lambda o: o["actions"][3].update(doc="/abs"), "actions[3].doc")
+        self.expect("define-update-result/v1", lambda o: o.update(applied=-1), "applied")
+        self.expect("define-update-result/v1", lambda o: o.update(ok=False), "ok false needs")
+
+
+class BuiltIns(Base):
+    def setUp(self):
+        super().setUp()
+        self.builtin = self.tmp / "builtins"
+        self.builtin.mkdir()
+        write_fake_define(self.builtin, "fake")
+        p = mock.patch.object(han, "BUILTIN_MODULES_DIR", self.builtin)
+        p.start()
+        self.addCleanup(p.stop)
+        self.init_with_roots()
+
+    def test_registered_automatically_and_marked_builtin(self):
+        rows = self.ok("module", "list")
+        self.assertEqual([(r["name"], r["builtin"], r["disabled"], r["stale"]) for r in rows], [("fake", True, False, False)])
+        self.assertEqual(rows[0]["root"], str((self.builtin / "fake").resolve()))
+        self.assertEqual(rows[0]["slots"][0]["lanes"], ["standard", "quick"])
+        self.assertEqual((self.home / "modules.json").read_text().strip(), "[]")
+        self.assertTrue(self.ok("module", "check", "--name", "fake")["valid"])
+
+    def test_new_uses_a_builtin_without_registration(self):
+        self.ok("config", "set", "default_method", "fake")
+        r = self.ok("new", "--name", "a", "--root", "personal")
+        self.assertEqual(r["method"], "fake")
+        self.assertEqual(self.ok("define", "methods")[0]["builtin"], True)
+
+    def test_user_module_with_a_builtin_name_is_refused(self):
+        d = write_fake_define(self.tmp / "mods", "fake")
+        code, _, err = self.run_han("module", "add", "--path", str(d))
         self.assertEqual(code, 1)
-        self.assertTrue(any("Problem" in e for e in res["errors"]))
+        self.assertIn("built-in", err)
 
-    def test_brief_failures(self):
-        proj = self.make_project()
-        shutil.copyfile(FIX / "docs-failing" / "brief-missing-heading.md", proj / "han" / "brief.md")
-        code, res = self.check("brief")
+    def test_clashing_registry_entry_is_reported(self):
+        d = write_fake_define(self.tmp / "mods", "fake")
+        entry = {"name": "fake", "version": "0.1.0", "summary": "x", "root": str(d),
+                 "manifest": han.with_defaults(json.loads((d / "han-module.json").read_text()))}
+        (self.home / "modules.json").write_text(json.dumps([entry]))
+        code, _, err = self.run_han("module", "list")
+        self.assertEqual(code, 2)
+        self.assertIn("clashes with the built-in", err)
+
+    def test_builtin_cannot_be_removed(self):
+        code, _, err = self.run_han("module", "remove", "--name", "fake")
         self.assertEqual(code, 1)
-        self.assertTrue(any("'## Users'" in e for e in res["errors"]))
+        self.assertIn("module disable", err)
 
-    def test_brief_out_of_order_missing_status_and_decision(self):
-        proj = self.make_project()
-        text = (proj / "han" / "brief.md").read_text()
-        text = text.replace("Status: approved\n", "").replace("Decision: go", "")
-        text = text.replace("## Problem", "## TMP").replace("## Users", "## Problem").replace("## TMP", "## Users")
-        (proj / "han" / "brief.md").write_text(text)
-        errs = self.check("brief")[1]["errors"]
-        self.assertTrue(any("out of order" in e for e in errs))
-        self.assertTrue(any("Status" in e for e in errs))
-        self.assertTrue(any("Decision" in e for e in errs))
+    def test_registry_entry_shadowing_a_builtin_can_be_removed(self):
+        d = write_fake_define(self.tmp / "mods", "fake")
+        entry = {"name": "fake", "version": "0.1.0", "summary": "x", "root": str(d),
+                 "manifest": han.with_defaults(json.loads((d / "han-module.json").read_text()))}
+        (self.home / "modules.json").write_text(json.dumps([entry]))
+        self.assertEqual(self.run_han("module", "list")[0], 2)
+        self.assertEqual(self.ok("module", "remove", "--name", "fake"), {"ok": True, "removed": "fake"})
+        self.assertEqual((self.home / "modules.json").read_text().strip(), "[]")
+        self.assertEqual([r["name"] for r in self.ok("module", "list")], ["fake"])
+        code, _, err = self.run_han("module", "remove", "--name", "fake")
+        self.assertEqual(code, 1)
+        self.assertIn("built-in", err)
 
-    def test_brief_file_missing(self):
-        self.make_project(docs=())
-        self.assertEqual(self.check("brief")[0], 1)
+    def test_disable_and_enable(self):
+        self.ok("new", "--name", "old", "--root", "personal", "--method", "fake")
+        r = self.ok("module", "disable", "--name", "fake")
+        self.assertEqual((r["ok"], r["disabled"]), (True, True))
+        self.assertTrue(self.ok("module", "list")[0]["disabled"])
+        self.assertEqual(self.ok("config", "get", "disabled_modules"), ["fake"])
+        code, _, err = self.run_han("new", "--name", "a", "--root", "personal", "--method", "fake")
+        self.assertEqual(code, 1)
+        self.assertIn("module enable --name fake", err)
+        self.assertFalse((self.roots / "p" / "a").exists())
+        code, _, err = self.run_han("phase", "--name", "old", "--to", "define:review")
+        self.assertEqual(code, 3)
+        self.assertIn("disabled", err)
+        self.assertIn("module enable", err)
+        self.assertEqual(self.run_han("check", "--name", "old")[0], 3)
+        self.ok("phase", "--name", "old", "--to", "parked")
+        self.assertTrue(self.ok("define", "methods")[0]["disabled"])
+        self.ok("module", "enable", "--name", "fake")
+        self.assertFalse(self.ok("module", "list")[0]["disabled"])
+        self.ok("phase", "--name", "old", "--to", "resume")
+        self.ok("phase", "--name", "old", "--to", "define:review")
 
-    def test_spec_requires_approved_go_brief(self):
-        proj = self.make_project()
-        self.edit(proj, "brief.md", "Status: approved", "Status: draft")
-        self.assertEqual(self.check("brief")[0], 0)
-        self.assertEqual(self.check("spec")[0], 1)
-        self.edit(proj, "brief.md", "Status: draft", "Status: approved")
-        self.edit(proj, "brief.md", "Decision: go", "Decision: park")
-        self.assertEqual(self.check("spec")[0], 1)
+    def test_only_builtins_can_be_disabled(self):
+        d = write_fake_define(self.tmp / "mods", "mine")
+        self.ok("module", "add", "--path", str(d))
+        self.assertEqual(self.run_han("module", "disable", "--name", "mine")[0], 1)
+        self.assertEqual(self.run_han("module", "disable", "--name", "nope")[0], 1)
+        self.assertEqual(self.run_han("module", "disable")[0], 2)
 
-    def test_spec_missing_scenario(self):
-        proj = self.make_project()
-        shutil.copyfile(FIX / "docs-failing" / "spec-no-scenario.md", proj / "han" / "spec.md")
-        res = self.check("spec")[1]
-        self.assertTrue(any("R1" in e and "scenario" in e for e in res["errors"]))
+    def test_the_default_method_cannot_be_disabled(self):
+        self.ok("config", "set", "default_method", "fake")
+        code, _, err = self.run_han("module", "disable", "--name", "fake")
+        self.assertEqual(code, 1)
+        self.assertIn("config set default_method", err)
+        self.assertEqual(self.ok("config", "get", "disabled_modules"), [])
 
-    def test_scenario_without_then_does_not_count(self):
-        proj = self.make_project(lang="tr")
-        self.edit(proj, "spec.md", "THEN selam verir", "selam verir")
-        self.assertTrue(any("R1" in e for e in self.check("spec")[1]["errors"]))
+    def test_default_method_cannot_be_a_disabled_builtin(self):
+        self.ok("module", "disable", "--name", "fake")
+        self.assertEqual(self.run_han("config", "set", "default_method", "fake")[0], 1)
 
-    def test_duplicate_requirement_id(self):
-        proj = self.make_project()
-        self.edit(proj, "spec.md", "### R2 Exit", "### R1 Exit")
-        self.assertTrue(any("duplicate" in e for e in self.check("spec")[1]["errors"]))
+    def test_invalid_builtin_fails_loudly_on_every_load(self):
+        (self.builtin / "fake" / "han-module.json").write_text(json.dumps({"schema": 9}))
+        code, _, err = self.run_han("module", "list")
+        self.assertEqual(code, 2)
+        self.assertIn("built-in module fake is invalid", err)
+        (self.builtin / "fake" / "han-module.json").write_text(json.dumps(fake_define_manifest()))
+        (self.builtin / "fake" / "guides" / "idea.md").unlink()
+        self.assertEqual(self.run_han("module", "list")[0], 2)
 
-    def test_task_unknown_requirement(self):
-        proj = self.make_project()
-        shutil.copyfile(FIX / "docs-failing" / "tasks-unknown-ref.md", proj / "han" / "tasks.md")
-        res = self.check("spec")[1]
-        self.assertTrue(any("unknown requirement R9" in e for e in res["errors"]))
+    def test_builtin_modules_dir_without_manifests_is_ignored(self):
+        (self.builtin / "junk").mkdir()
+        (self.builtin / "afile").write_text("x")
+        self.assertEqual([r["name"] for r in self.ok("module", "list")], ["fake"])
 
-    def test_uncovered_requirement_is_warning(self):
-        proj = self.make_project()
-        self.edit(proj, "tasks.md", "(R2)", "(R1)")
-        self.edit(proj, "tasks.md", "(R1, R2)", "(R1)")
-        code, res = self.check("spec")
-        self.assertEqual(code, 0)
-        self.assertEqual(res["errors"], [])
-        self.assertTrue(any("R2" in w for w in res["warnings"]))
+    def test_real_builtins_ship_with_the_plugin(self):
+        with mock.patch.object(han, "BUILTIN_MODULES_DIR", REPO / "modules"):
+            rows = self.ok("module", "list")
+            names = [r["name"] for r in rows]
+            self.assertIn("spec", names)
+            spec = next(r for r in rows if r["name"] == "spec")
+            self.assertTrue(spec["builtin"])
+            self.assertEqual((spec["slots"][0]["lanes"], spec["slots"][0]["default_lane"]), (["standard", "fast"], "standard"))
+            self.assertTrue(all(r["builtin"] and not r["disabled"] and not r["stale"] for r in rows))
+            methods = {m["name"]: m for m in self.ok("define", "methods")}
+            self.assertTrue(methods["spec"]["default"])
+            self.assertTrue(all(m["guides"]["idea"] for m in methods.values()))
 
-    def test_build_blocked_by_question_in_either_language(self):
-        for lang in ("en", "tr"):
-            proj = self.make_project(f"q-{lang}", lang=lang)
-            p = proj / "han" / "spec.md"
-            p.write_text(p.read_text() + "\n[QUESTION] open?\n")
-            code, res = self.check("build", f"q-{lang}")
-            self.assertEqual(code, 1)
-            self.assertTrue(any("[QUESTION]" in e for e in res["errors"]))
-            self.assertEqual(self.check("spec", f"q-{lang}")[0], 0)
 
-    def test_build_requires_approved_spec_and_plan(self):
-        proj = self.make_project()
-        self.edit(proj, "plan.md", "Status: approved", "Status: draft")
-        res = self.check("build")[1]
-        self.assertEqual([e for e in res["errors"] if "plan.md" in e], ["plan.md: Status must be approved"])
+class NoMethodVocabulary(unittest.TestCase):
+    FORBIDDEN = ("brief.md", "spec.md", "tasks.md", "[QUESTION]", "WHEN", "### R", "- [ ] T")
 
-    def test_fast_lane_build(self):
-        proj = self.make_project("f", lane="fast", docs=("brief", "tasks"))
-        code, res = self.check("build", "f")
-        self.assertEqual((code, res["open_tasks"]), (0, 2))
-        self.assertEqual(self.check("spec", "f")[0], 1)
-        self.edit(proj, "brief.md", "Status: approved", "Status: draft")
-        self.assertEqual(self.check("build", "f")[0], 1)
-        self.edit(proj, "brief.md", "Status: draft", "Status: approved")
-        (proj / "han" / "tasks.md").write_text("# t\nStatus: approved\n\n## Tasks\nnone\n")
-        self.assertTrue(any("at least one task" in e for e in self.check("build", "f")[1]["errors"]))
-        (proj / "han" / "tasks.md").unlink()
-        self.assertEqual(self.check("build", "f")[0], 1)
-
-    def test_invalid_project_name(self):
-        self.make_project()
-        self.assertEqual(self.run_han("check", "--project", "../x", "--stage", "brief")[0], 1)
+    def test_the_core_knows_no_method(self):
+        text = (Path(han.__file__)).read_text(encoding="utf-8")
+        found = [w for w in self.FORBIDDEN if w in text]
+        self.assertEqual(found, [], "method vocabulary in tools/han.py")
+        for word in ("plan.md", "Success signal", "THEN"):
+            self.assertNotIn(word, text, word)
 
 
 class Plugins(Base):
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(han, "BUILTIN_MODULES_DIR", REPO / "modules")
+        p.start()
+        self.addCleanup(p.stop)
+
     def entry(self, **over):
         e = {"name": "example", "command": "/example:run", "summary": "Does a thing.", "stages": ["idea", "build"],
              "use_when": "when X", "avoid_when": "when Y", "kinds": ["personal", "work"], "cost": "low"}
@@ -488,13 +1151,28 @@ class Context(Base):
         self.assertEqual(self.ctx(), "")
 
     def test_inside_project(self):
-        proj = self.make_project(phase="brief-approved")
+        proj = self.make_project(stage="review", status_line="review, 1/2 tasks done",
+                                 next={"text": "Approve it", "command": "/han:idea"})
         out = self.ctx(proj)
         self.assertIn("demo", out)
         self.assertIn("personal", out)
-        self.assertIn("full lane", out)
-        self.assertIn("brief-approved", out)
-        self.assertIn("/han:spec", out)
+        self.assertIn("fake method", out)
+        self.assertIn("standard lane", out)
+        self.assertIn("phase define, stage review", out)
+        self.assertIn("status: review, 1/2 tasks done", out)
+        self.assertIn("next: Approve it", out)
+
+    def test_inside_parked_and_done_projects(self):
+        parked = self.make_project("pk", phase="parked")
+        self.assertIn("phase parked", self.ctx(parked))
+        self.assertIn("--to resume", self.ctx(parked))
+        done = self.make_project("dn", phase="done", next={"text": "stale", "command": None})
+        self.assertIn("next: none", self.ctx(done))
+
+    def test_context_never_runs_the_method_module(self):
+        proj = self.make_project(method="not-registered")
+        with mock.patch.object(han, "run_define", side_effect=AssertionError("ran a module")):
+            self.assertIn("not-registered method", self.ctx(proj))
 
     def test_outside_with_plugins(self):
         self.init_with_roots()
@@ -538,20 +1216,7 @@ class Context(Base):
 
 
 class Fixes(Base):
-    def check(self, stage="build", name="demo"):
-        code, o, _ = self.run_han("check", "--project", name, "--stage", stage)
-        return code, json.loads(o)
-
     # 1
-    def test_zero_requirements_and_zero_tasks_error(self):
-        proj = self.make_project()
-        (proj / "han" / "spec.md").write_text(
-            "# s\nStatus: approved\n\n## Overview\nx\n\n## Requirements\nnone\n\n## Non-functional\nx\n\n## Open questions\nx\n")
-        (proj / "han" / "tasks.md").write_text("# t\nStatus: approved\n\n## Tasks\nnone\n")
-        errs = self.check("spec")[1]["errors"]
-        self.assertTrue(any("spec.md: no requirements" in e for e in errs), errs)
-        self.assertTrue(any("tasks.md: needs at least one task" in e for e in errs), errs)
-
     # 2
     def test_root_add_file_path_is_validation_error(self):
         self.ok("init")
@@ -573,23 +1238,7 @@ class Fixes(Base):
             code, _, err = self.run_han("root", "add", "--id", "r", "--path", str(self.tmp / "z"), "--kind", "work")
         self.assertEqual((code, "denied" in err), (2, True))
 
-    def test_new_without_git_exits_2_and_cleans_up(self):
-        self.init_with_roots()
-        with mock.patch.object(han.subprocess, "run", side_effect=FileNotFoundError(2, "No such file", "git")):
-            code, _, err = self.run_han("new", "--name", "a", "--root", "personal")
-        self.assertEqual(code, 2)
-        self.assertIn("git", err)
-        self.assertFalse((self.roots / "p" / "a").exists())
-        self.assertEqual(self.ok("list"), [])
-
     # 3
-    def test_done_requires_no_open_tasks(self):
-        self.make_project(phase="building")
-        code, _, err = self.run_han("phase", "--project", "demo", "--set", "done")
-        self.assertEqual(code, 1)
-        self.assertIn("2 open", err)
-        self.assertEqual(self.phase_of("demo"), "building")
-
     # 4
     def test_plugin_field_length_limits(self):
         self.ok("init")
@@ -630,123 +1279,353 @@ class Fixes(Base):
         self.assertEqual(self.run_han("list", "--nope")[0], 2)
 
     # 6
-    def test_new_writes_gitignore_once(self):
-        self.init_with_roots()
-        proj = Path(self.ok("new", "--name", "g", "--root", "personal")["path"])
-        lines = (proj / ".gitignore").read_text().splitlines()
-        for want in (".DS_Store", ".env", ".env.*", "*.pem", "*.key", "__pycache__/", "node_modules/", "build/", "dist/", ".venv/"):
-            self.assertIn(want, lines)
-        pre = self.roots / "p" / "h"
-        pre.mkdir(parents=True)
-        self.ok("new", "--name", "h", "--root", "personal")
-        self.assertTrue((pre / ".gitignore").is_file())
-
     # 7
-    def test_task_colon_warning_and_duplicates(self):
-        proj = self.make_project()
-        (proj / "han" / "tasks.md").write_text(
-            "# t\nStatus: approved\n\n## Tasks\n- [ ] T1: Scaffold (R1)\n- [x] T2: [P] Exit (R2)\n"
-            "- [ ] Tx broken line\n- [ ] T3\n")
-        code, res = self.check("spec")
-        self.assertEqual(res["errors"], [], res)
-        self.assertEqual(sum("does not parse" in w for w in res["warnings"]), 2, res["warnings"])
-        self.assertEqual(self.check("build")[1]["open_tasks"], 1)
-        (proj / "han" / "tasks.md").write_text(
-            "# t\nStatus: approved\n\n## Tasks\n- [ ] T1 a (R1)\n- [ ] T1 b (R2)\n")
-        self.assertTrue(any("duplicate task id T1" in e for e in self.check("spec")[1]["errors"]))
+SPEC_FIX = REPO / "modules" / "spec" / "tests" / "fixtures" / "docs"
+
+
+class EndToEndSpec(Base):
+    """The real built-in spec module through the core, with the real core templates."""
+
+    def setUp(self):
+        super().setUp()
+        for name, val in (("BUILTIN_MODULES_DIR", REPO / "modules"), ("TEMPLATES_DIR", REPO / "templates"),
+                          ("DEFAULTS_DIR", REPO / "defaults")):
+            p = mock.patch.object(han, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.init_with_roots()
+
+    def fill(self, proj, lang="en"):
+        for f in ("brief", "spec", "plan", "tasks"):
+            text = (SPEC_FIX / lang / f"{f}.md").read_text(encoding="utf-8").replace("Status: approved", "Status: draft")
+            (proj / "han" / f"{f}.md").write_text(text, encoding="utf-8")
+
+    def test_new_to_done(self):
+        r = self.ok("new", "--name", "e2e", "--root", "personal")
+        proj = Path(r["path"])
+        self.assertEqual((r["method"], r["lane"], r["phase"], r["stage"]), ("spec", "standard", "define", "idea"))
+        self.assertEqual(r["docs"]["all"], ["han/brief.md", "han/spec.md", "han/plan.md", "han/tasks.md", "han/decisions.md", "han/method.json"])
+        self.assertEqual(r["next"]["command"], "/han:idea")
+        self.assertTrue((proj / "han" / "method.json").is_file())
+        claude = (proj / "CLAUDE.md").read_text()
+        for doc in r["docs"]["all"]:
+            self.assertIn(f"`{doc}`", claude)
+        self.assertNotIn("{{", claude + (proj / "README.md").read_text())
+
+        # Untouched templates: not ready, with reasons from the module.
+        code, o, _ = self.run_han("check", "--name", "e2e")
+        self.assertEqual(code, 1)
+        self.assertTrue(any("Decision" in e for e in json.loads(o)["errors"]))
+        self.fill(proj)
+
+        self.assertEqual(self.run_han("phase", "--name", "e2e", "--to", "define:brief-approved")[0], 1)
+        self.assertEqual(self.entry("e2e")["stage"], "idea")
+        r = self.ok("phase", "--name", "e2e", "--to", "define:brief-approved", "--approved")
+        self.assertEqual((r["phase"], r["stage"], r["next"]["command"]), ("define", "brief-approved", "/han:spec"))
+        self.assertIn("Status: approved", (proj / "han" / "brief.md").read_text())
+
+        code, _, err = self.run_han("phase", "--name", "e2e", "--to", "building")
+        self.assertEqual(code, 1)
+        self.assertIn("not ready", err)
+        r = self.ok("phase", "--name", "e2e", "--to", "define:spec-approved", "--approved")
+        self.assertEqual((r["stage"], r["status_line"]), ("spec-approved", "spec approved, 1/3 tasks done"))
+        rep = self.ok("define", "report", "--name", "e2e")
+        self.assertTrue(rep["ready"])
+        self.assertEqual([a["id"] for a in rep["requirements"][0]["acceptance"]], ["R1.1"])
+        self.assertEqual([(t["id"], t["done"], t["parallel"], t["refs"]) for t in rep["tasks"]],
+                         [("T1", True, False, ["R1"]), ("T2", False, True, ["R2"]), ("T3", False, True, ["R1", "R2"])])
+        self.assertEqual(rep["docs"]["how"], "han/plan.md")
+
+        r = self.ok("phase", "--name", "e2e", "--to", "building")
+        self.assertEqual(r["phase"], "building")
+        code, _, err = self.run_han("phase", "--name", "e2e", "--to", "done")
+        self.assertEqual(code, 1)
+        self.assertIn("2 open task(s): T2, T3", err)
+
+        actions = self.tmp / "a.json"
+        actions.write_text(json.dumps({"actions": [{"type": "task_done", "id": "T2"}, {"type": "task_done", "id": "T3"},
+                                                    {"type": "decision", "text": "Use stdlib only\nContext: none needed."}]}))
+        res = self.ok("define", "update", "--name", "e2e", "--file", str(actions))
+        self.assertEqual((res["ok"], res["applied"]), (True, 3))
+        self.assertEqual((proj / "han" / "tasks.md").read_text().count("- [x]"), 3)
+        self.assertIn("## 2026-01-02 - Use stdlib only", (proj / "han" / "decisions.md").read_text())
+        r = self.ok("phase", "--name", "e2e", "--to", "done")
+        self.assertEqual((r["phase"], r["status_line"], r["next"]), ("done", "spec approved, 3/3 tasks done", None))
+
+    def test_fast_lane_through_the_core(self):
+        r = self.ok("new", "--name", "quickie", "--root", "work", "--lane", "fast", "--language", "tr")
+        proj = Path(r["path"])
+        self.assertEqual((r["lane"], r["docs"]["all"]), ("fast", ["han/brief.md", "han/tasks.md", "han/decisions.md", "han/method.json"]))
+        self.assertFalse((proj / "han" / "spec.md").exists())
+        self.assertIn("## Sorun", (proj / "han" / "brief.md").read_text())
+        self.assertIn("Yöntem: spec (fast hattı)", (proj / "CLAUDE.md").read_text())
+        for f in ("brief", "tasks"):
+            text = (SPEC_FIX / "tr" / f"{f}.md").read_text(encoding="utf-8").replace("Status: approved", "Status: draft")
+            (proj / "han" / f"{f}.md").write_text(text, encoding="utf-8")
+        self.assertEqual(self.run_han("phase", "--name", "quickie", "--to", "define:spec-approved", "--approved")[0], 1)
+        r = self.ok("phase", "--name", "quickie", "--to", "define:brief-approved", "--approved")
+        self.assertEqual(r["stage"], "brief-approved")
+        rep = self.ok("define", "report", "--name", "quickie")
+        self.assertTrue(rep["ready"])
+        self.assertEqual(rep["docs"]["how"], "han/brief.md")
+        self.assertEqual(rep["stages"], ["idea", "brief-approved"])
+        self.ok("phase", "--name", "quickie", "--to", "building")
+
+    def test_core_templates_render_in_both_languages(self):
+        for lang, marker in (("en", "Read the project documents first"), ("tr", "Önce proje belgelerini oku")):
+            proj = Path(self.ok("new", "--name", f"p-{lang}", "--root", "personal", "--language", lang)["path"])
+            claude = (proj / "CLAUDE.md").read_text()
+            self.assertIn(marker, claude)
+            self.assertIn("`han/spec.md`", claude)
+            self.assertNotIn("{{", claude)
+
+    def test_check_stage_alias_with_the_real_module(self):
+        proj = Path(self.ok("new", "--name", "al", "--root", "personal")["path"])
+        self.fill(proj)
+        code, o, e = self.run_han("check", "--name", "al", "--stage", "brief")
+        self.assertEqual((code, json.loads(o)["errors"]), (1, ["approval by the user is required (approved_by_user: true)"]))
+        self.assertIn("deprecated", e)
+        self.assertEqual(self.run_han("check", "--name", "al", "--stage", "spec")[0], 1)
+        self.assertEqual(self.run_han("check", "--name", "al", "--stage", "build")[0], 1)
+
+    def test_existing_0_2_project_keeps_working(self):
+        """A project entry from before methods: phase and lane are mapped; the module falls back to the documents."""
+        proj = self.tmp / "old"
+        (proj / "han").mkdir(parents=True)
+        for f in ("brief", "spec", "plan", "tasks"):
+            shutil.copyfile(SPEC_FIX / "en" / f"{f}.md", proj / "han" / f"{f}.md")
+        (proj / "han" / "decisions.md").write_text("# d\n")
+        (self.home / "projects.json").write_text(json.dumps([
+            {"name": "old", "path": str(proj), "root": "personal", "kind": "personal", "lane": "full", "phase": "spec-approved",
+             "language": "en", "created": "x", "updated": "x"}]))
+        rep = self.ok("define", "report", "--name", "old")
+        self.assertEqual((rep["lane"], rep["stage"], rep["ready"]), ("standard", "spec-approved", True))
+        r = self.ok("phase", "--name", "old", "--to", "building")
+        self.assertEqual((r["method"], r["phase"], r["stage"]), ("spec", "building", "spec-approved"))
+
+
+class EndToEndQuick(Base):
+    """The real built-in quick module through the core: no core change is needed to use another method."""
+
+    SCOPE = """# e2e — scope
+Status: draft
+
+## Goal
+Print a greeting.
+
+## Acceptance
+- A1: running the tool prints hello
+- A2: running it with a name prints hello and the name
+
+## Tasks
+- [ ] T1 [P] Write `src/greet.py` with tests (A1, A2)
+- [ ] T2 Add a README (A1)
+
+## Notes
+"""
+
+    def setUp(self):
+        super().setUp()
+        for name, val in (("BUILTIN_MODULES_DIR", REPO / "modules"), ("TEMPLATES_DIR", REPO / "templates"),
+                          ("DEFAULTS_DIR", REPO / "defaults")):
+            p = mock.patch.object(han, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.init_with_roots()
+
+    def test_new_to_done(self):
+        r = self.ok("new", "--name", "e2e", "--root", "personal", "--method", "quick")
+        proj = Path(r["path"])
+        self.assertEqual((r["method"], r["lane"], r["phase"], r["stage"]), ("quick", "standard", "define", "draft"))
+        self.assertEqual(r["docs"]["all"], ["han/scope.md"])
+        self.assertTrue(r["guides"]["idea"])
+        self.assertIsNone(r["guides"]["define"])
+        self.assertIn("`han/scope.md`", (proj / "CLAUDE.md").read_text())
+        self.assertEqual(self.ok("define", "guide", "--name", "e2e")["method"], "quick")
+        self.assertEqual(self.run_han("define", "guide", "--name", "e2e", "--which", "define")[0], 1)
+
+        self.assertEqual(self.run_han("check", "--name", "e2e")[0], 1)
+        (proj / "han" / "scope.md").write_text(self.SCOPE, encoding="utf-8")
+        code, o, _ = self.run_han("check", "--name", "e2e", "--to", "approved")
+        self.assertEqual((code, json.loads(o)["errors"]), (1, ["approval by the user is required (approved_by_user: true)"]))
+        self.assertEqual(self.run_han("phase", "--name", "e2e", "--to", "building")[0], 1)
+        r = self.ok("phase", "--name", "e2e", "--to", "define:approved", "--approved")
+        self.assertEqual((r["phase"], r["stage"], r["next"]["command"]), ("define", "approved", "/han:build"))
+        self.assertIn("Status: approved", (proj / "han" / "scope.md").read_text())
+
+        rep = self.ok("define", "report", "--name", "e2e")
+        self.assertTrue(rep["ready"])
+        self.assertEqual(rep["docs"]["how"], "han/scope.md")
+        self.assertEqual([a["id"] for a in rep["requirements"][0]["acceptance"]], ["A1", "A2"])
+        r = self.ok("phase", "--name", "e2e", "--to", "building")
+        self.assertEqual(r["phase"], "building")
+        code, _, err = self.run_han("phase", "--name", "e2e", "--to", "done")
+        self.assertEqual(code, 1)
+        self.assertIn("2 open task(s): T1, T2", err)
+
+        actions = self.tmp / "a.json"
+        actions.write_text(json.dumps({"actions": [{"type": "task_done", "id": "T1"}, {"type": "task_done", "id": "T2"},
+                                                    {"type": "decision", "text": "Use stdlib only"}]}))
+        res = self.ok("define", "update", "--name", "e2e", "--file", str(actions))
+        self.assertEqual((res["ok"], res["applied"]), (True, 3))
+        self.assertIn("- 2026-01-02: Use stdlib only", (proj / "han" / "scope.md").read_text())
+        r = self.ok("phase", "--name", "e2e", "--to", "done")
+        self.assertEqual((r["phase"], r["status_line"], r["next"]), ("done", "approved, 2/2 tasks done", None))
+
+    def test_unknown_lane_is_refused_by_the_manifest(self):
+        code, _, err = self.run_han("new", "--name", "x", "--root", "personal", "--method", "quick", "--lane", "fast")
+        self.assertEqual(code, 1)
+        self.assertIn("not offered", err)
+
+    def test_disabling_spec_leaves_quick_working(self):
+        self.ok("config", "set", "default_method", "quick")
+        self.ok("module", "disable", "--name", "spec")
+        code, _, err = self.run_han("new", "--name", "nope", "--root", "personal", "--method", "spec")
+        self.assertEqual(code, 1)
+        self.assertIn("module enable --name spec", err)
+        r = self.ok("new", "--name", "q", "--root", "work")
+        self.assertEqual(r["method"], "quick")
+        methods = {m["name"]: m for m in self.ok("define", "methods")}
+        self.assertTrue(methods["spec"]["disabled"])
+        self.assertTrue(methods["quick"]["default"])
+        (Path(r["path"]) / "han" / "scope.md").write_text(self.SCOPE, encoding="utf-8")
+        self.ok("phase", "--name", "q", "--to", "define:approved", "--approved")
+        self.assertEqual(self.ok("phase", "--name", "q", "--to", "building")["phase"], "building")
+        self.assertEqual(self.ok("list")[0]["method"], "quick")
+
+    def test_the_default_method_cannot_be_a_disabled_one(self):
+        code, _, err = self.run_han("module", "disable", "--name", "spec")
+        self.assertEqual(code, 1)
+        self.assertIn("default method", err)
+        self.ok("config", "set", "default_method", "quick")
+        self.ok("module", "disable", "--name", "spec")
+        self.assertEqual(self.run_han("config", "set", "default_method", "spec")[0], 1)
+
+
+class SecondReviewFixes(Base):
+    """Behaviour added after the 0.3 review: context documents, build guide, core decisions, refusals and pruning."""
+
+    def setUp(self):
+        super().setUp()
+        self.use_fake_method()
+        self.ok("new", "--name", "demo", "--root", "personal")
+        self.proj = self.roots / "p" / "demo"
+
+    def report_obj(self):
+        return json.loads(json.dumps({
+            "contract": "define-report/v1", "method": "m", "stage": "a", "stages": ["a"], "lane": "standard", "ready": False,
+            "gate": {"ok": True, "errors": [], "warnings": [], "open_items": 0}, "requirements": [], "tasks": [],
+            "docs": {"how": None, "decisions": None, "all": ["han/x.md"]}, "next": None, "status_line": "s"}))
+
+    def test_docs_context_is_optional_and_validated(self):
+        o = self.report_obj()
+        self.assertEqual(han.validate_contract("define-report/v1", o), [])
+        o["docs"]["context"] = ["han/x.md"]
+        self.assertEqual(han.validate_contract("define-report/v1", o), [])
+        for bad in ("han/x.md", ["/abs"], ["../x"], [1]):
+            o["docs"]["context"] = bad
+            errors = han.validate_contract("define-report/v1", o)
+            self.assertTrue(any("docs.context" in e for e in errors), (bad, errors))
+
+    def test_docs_context_defaults_to_all(self):
+        rep = self.ok("define", "report", "--name", "demo")
+        self.assertEqual(rep["docs"]["context"], rep["docs"]["all"])
+
+    def test_build_guide_is_a_manifest_key(self):
+        d = write_fake_define(self.tmp / "mods", "withbuild",
+                              guides={"idea": "${MODULE_ROOT}/guides/idea.md", "build": "${MODULE_ROOT}/guides/build.md"})
+        self.assertEqual(han.validate_manifest(json.loads((d / "han-module.json").read_text())), [])
+        self.assertTrue(any("build.md" in e or "not found" in e for e in han.guide_problems(
+            json.loads((d / "han-module.json").read_text()), d)))
+        (d / "guides" / "build.md").write_text("Build guide of withbuild\n")
+        self.ok("module", "add", "--path", str(d))
+        self.ok("new", "--name", "wb", "--root", "personal", "--method", "withbuild")
+        r = self.ok("define", "guide", "--name", "wb", "--which", "build")
+        self.assertEqual(r["content"], "Build guide of withbuild\n")
+        code, o, _ = self.run_han("define", "guide", "--name", "demo", "--which", "build")
+        self.assertEqual((code, json.loads(o)["content"]), (1, None))
+
+    def test_building_with_nothing_cached_continues_building(self):
+        self.make_project("old", phase="building", stage="approved")
+        self.assertEqual(self.entry("old")["next"], {"text": "Continue building", "command": "/han:build"})
+        self.make_project("old2", phase="define")
+        self.assertIsNone(self.entry("old2")["next"])
+
+    def test_missing_project_folder_is_refused_and_not_recreated(self):
+        shutil.rmtree(self.proj)
+        for argv in (("define", "report", "--name", "demo"), ("check", "--name", "demo"),
+                     ("define", "gate", "--name", "demo", "--to", "review"),
+                     ("phase", "--name", "demo", "--to", "define:review")):
+            code, _, err = self.run_han(*argv)
+            self.assertEqual(code, 2, argv)
+            self.assertIn("does not exist", err)
+        (self.tmp / "a.json").write_text(json.dumps({"actions": [{"type": "task_done", "id": "T1"}]}))
+        self.assertEqual(self.run_han("define", "update", "--name", "demo", "--file", str(self.tmp / "a.json"))[0], 2)
+        self.assertFalse(self.proj.exists())
+        self.ok("phase", "--name", "demo", "--to", "dropped")
+
+    def test_plugin_stages_core_and_method_declared(self):
+        d = write_fake_define(self.tmp / "mods", "declares", plugin_stages=["review-time"])
+        self.ok("module", "add", "--path", str(d))
+
+        def add(stages):
+            f = self.tmp / "pl.json"
+            f.write_text(json.dumps({"name": "e", "command": "/e:r", "summary": "s", "stages": stages, "kinds": ["work"]}))
+            return self.run_han("plugin", "add", "--file", str(f))
+        self.assertEqual(add(["define", "build", "release", "review-time"])[0], 0)
+        code, _, err = add(["idea"])
+        self.assertEqual(code, 1)
+        self.assertIn("stages", err)
+        bad = write_fake_define(self.tmp / "mods", "badstages", plugin_stages=["Bad Name"])
+        self.assertEqual(self.run_han("module", "add", "--path", str(bad))[0], 1)
+
+    def test_core_keeps_decisions_when_the_method_has_none(self):
+        text = (self.proj / "han" / "decisions.md").read_text()
+        self.assertTrue(text.startswith("# demo — decisions"))
+        f = self.tmp / "a.json"
+        f.write_text(json.dumps({"actions": [{"type": "decision", "text": "Use X\nbecause Y"}]}))
+        res = self.ok("define", "update", "--name", "demo", "--file", str(f))
+        self.assertEqual((res["ok"], res["applied"]), (True, 1))
+        self.assertTrue((self.proj / "han" / "decisions.md").read_text().endswith("## 2026-01-02 - Use X\nbecause Y\n"))
+        index = [json.loads(l)["action"] for l in (self.proj / "han" / "runs" / "index.jsonl").read_text().splitlines()]
+        self.assertEqual(index, ["scaffold"])
+        f.write_text(json.dumps({"actions": [{"type": "decision", "text": ""}]}))
+        self.assertEqual(self.run_han("define", "update", "--name", "demo", "--file", str(f))[0], 1)
+
+    def test_report_run_folders_are_pruned_to_the_newest_twenty(self):
+        runs = self.proj / "han" / "runs"
+        for i in range(25):
+            (runs / f"2025010{i // 10}-0000{i % 10:02d}" / "define-report").mkdir(parents=True)
+        self.ok("define", "report", "--name", "demo")
+        left = sorted(d.parent.name for d in runs.glob("*/define-report"))
+        self.assertEqual(len(left), 20)
+        self.assertNotIn("20250100-000000", left)
+        self.assertTrue((runs / "index.jsonl").is_file())
 
 
 class Shipped(unittest.TestCase):
-    """Uses the real templates/ and defaults/, not fixtures."""
-
-    BRIEF = {"en": ["Problem", "Users", "Success signal", "Non-goals", "Risks and assumptions", "Alternatives"],
-             "tr": ["Sorun", "Kullanıcılar", "Başarı işareti", "Kapsam dışı", "Riskler ve varsayımlar", "Alternatifler"]}
-
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp()).resolve()
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        env = mock.patch.dict(os.environ, {"HAN_HOME": str(self.tmp / "home"), "HAN_TODAY": "2026-01-02"})
-        env.start()
-        self.addCleanup(env.stop)
-
-    def run_han(self, *argv):
-        o, e = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(o), contextlib.redirect_stderr(e):
-            code = han.main(list(argv))
-        return code, o.getvalue(), e.getvalue()
-
-    def ok(self, *argv):
-        code, o, e = self.run_han(*argv)
-        self.assertEqual(code, 0, e)
-        return json.loads(o)
-
-    @staticmethod
-    def strip_comments(text):
-        import re
-        return re.sub(r"<!--.*?-->", "", text, flags=re.S)
-
-    def setup_roots(self):
-        self.ok("init")
-        cfg = json.loads((self.tmp / "home" / "config.json").read_text())
-        cfg["roots"] = [{"id": "personal", "path": str(self.tmp / "p"), "kind": "personal", "description": ""}]
-        (self.tmp / "home" / "config.json").write_text(json.dumps(cfg))
-
-    def fill(self, proj, lang):
-        docs = proj / "han"
-        for f in ("brief.md", "spec.md", "plan.md", "tasks.md"):
-            t = (docs / f).read_text(encoding="utf-8")
-            t = self.strip_comments(t)
-            t = t.replace("Status: draft", "Status: approved", 1)
-            if f == "brief.md":
-                t = t.replace("Decision: ", "Decision: go")
-            if f == "spec.md":
-                h = han.REQUIREMENTS_HEADING[lang]
-                t = t.replace(f"## {h}\n", f"## {h}\n### R1 Greets\n- WHEN a user runs it THEN it greets\n", 1)
-            if f == "tasks.md":
-                t = t.rstrip() + "\n- [ ] T1 [P] Build the greeter (R1)\n"
-            (docs / f).write_text(t, encoding="utf-8")
-        return docs
-
-    def test_shipped_templates_pass_check_both_languages(self):
-        self.setup_roots()
-        for lang in ("en", "tr"):
-            r = self.ok("new", "--name", f"p-{lang}", "--root", "personal", "--language", lang)
-            proj = Path(r["path"])
-            # Untouched template: spec stage must fail (no requirements, draft brief).
-            code, o, _ = self.run_han("check", "--project", f"p-{lang}", "--stage", "spec")
-            self.assertEqual(code, 1, lang)
-            self.assertTrue(any("no requirements" in e for e in json.loads(o)["errors"]), lang)
-            self.fill(proj, lang)
-            for stage in ("brief", "spec", "build"):
-                code, o, e = self.run_han("check", "--project", f"p-{lang}", "--stage", stage)
-                self.assertEqual(code, 0, f"{lang} {stage}: {o}")
-                self.assertEqual(json.loads(o)["errors"], [])
-            self.ok("phase", "--project", f"p-{lang}", "--set", "brief-approved")
-            self.ok("phase", "--project", f"p-{lang}", "--set", "spec-approved")
-            self.ok("phase", "--project", f"p-{lang}", "--set", "building")
-
-    def test_shipped_fast_lane_passes(self):
-        self.setup_roots()
-        for lang in ("en", "tr"):
-            proj = Path(self.ok("new", "--name", f"f-{lang}", "--root", "personal", "--lane", "fast", "--language", lang)["path"])
-            self.fill_fast(proj)
-            code, o, _ = self.run_han("check", "--project", f"f-{lang}", "--stage", "build")
-            self.assertEqual(code, 0, o)
-
-    def fill_fast(self, proj):
-        docs = proj / "han"
-        for f in ("brief.md", "tasks.md"):
-            t = self.strip_comments((docs / f).read_text(encoding="utf-8")).replace("Status: draft", "Status: approved", 1)
-            if f == "brief.md":
-                t = t.replace("Decision: ", "Decision: go")
-            else:
-                t = t.rstrip() + "\n- [ ] T1 Do it\n"
-            (docs / f).write_text(t, encoding="utf-8")
-
     def test_default_roots_are_the_documented_placeholders(self):
-        cfg = json.loads((han.DEFAULTS_DIR / "config.json").read_text())
+        cfg = json.loads((REPO / "defaults" / "config.json").read_text())
         self.assertEqual([r["path"] for r in cfg["roots"]], ["~/projects/personal", "~/projects/work"])
         self.assertEqual([(r["id"], r["kind"]) for r in cfg["roots"]], [("personal", "personal"), ("work", "work")])
+        self.assertEqual(cfg["default_method"], "spec")
+
+    def test_skills_and_agents_are_method_free(self):
+        files = list((REPO / "skills").glob("*/SKILL.md")) + list((REPO / "agents").glob("*.md"))
+        self.assertTrue(files)
+        for f in files:
+            text = f.read_text(encoding="utf-8")
+            for word in ("brief.md", "spec.md", "plan.md", "tasks.md", "decisions.md", "scope.md", "[QUESTION]", "WHEN ", "### R"):
+                self.assertNotIn(word, text, f"{f.name}: {word}")
+
+    def test_shipped_core_templates_are_method_free(self):
+        for lang in ("en", "tr"):
+            names = sorted(p.name for p in (REPO / "templates" / lang).iterdir())
+            self.assertEqual(names, ["CLAUDE.md", "README.md"])
+            for f in names:
+                text = (REPO / "templates" / lang / f).read_text(encoding="utf-8")
+                for word in ("brief", "spec.md", "plan.md", "tasks.md", "WHEN"):
+                    self.assertNotIn(word, text, f"{lang}/{f}: {word}")
 
 
 FAKE_MODULE_PY = """\
@@ -1072,7 +1951,7 @@ class PlatformDetection(ModuleBase):
         self.assertTrue(entry["platforms_manual"])
 
     def test_new_detects_once_and_ignores_runs(self):
-        self.init_with_roots()
+        self.use_fake_method()
         proj = Path(self.ok("new", "--name", "nw", "--root", "personal")["path"])
         entry = next(p for p in self.ok("list") if p["name"] == "nw")
         self.assertEqual((entry["platforms"], entry["platforms_manual"], entry["module_prefs"]), ([], False, {}))

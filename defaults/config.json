@@ -1,6 +1,7 @@
 {
   "language": "en",
   "parallel_devices": false,
+  "default_method": "spec",
   "roots": [
     {"id": "personal", "path": "~/projects/personal", "kind": "personal", "description": "Personal projects"},
     {"id": "work", "path": "~/projects/work", "kind": "work", "description": "Work projects"}

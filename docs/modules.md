@@ -1,8 +1,8 @@
 # Han modules
 
-Han's core knows the flow (idea → spec → build → release), the documents and the gates. Everything platform- or tool-specific lives in **modules**: small, separate Claude Code plugins that fill a **slot** of the flow and talk to Han only through files. Han never names a module; the user installs and registers the ones they want.
+Han's core knows the phases (`define` → `building` → `done`) and the gates; how a project is *defined* is a **method module** in the `define` slot (see [define.md](define.md)). Everything platform- or tool-specific lives in further **modules**: small, separate Claude Code plugins that fill a **slot** of the flow and talk to Han only through files. Han never names a third-party module; the user installs and registers the ones they want. Han's own built-in methods (`spec`, `quick`) are modules too and are registered automatically.
 
-This file is the contract for module authors and for Han's own code. Version: modules contract v1 (Han 0.2).
+This file is the contract for module authors and for Han's own code. Version: modules contract v1 (Han 0.2, unchanged in 0.3; the `define` slot is specified in [define.md](define.md)).
 
 ## Concepts
 
@@ -15,11 +15,12 @@ This file is the contract for module authors and for Han's own code. Version: mo
 
 | Slot | When it runs | Input → output contract |
 |---|---|---|
+| `define` | creating a project and every define step, gate, report and update of it | `define-*/v1` actions, see [define.md](define.md) |
 | `build.compile` | once per build round: in the wave that finishes the last open task, after tests pass, before the reviewer | `compile-input/v1` → `compile-report/v1` |
 | `build.verify` | right after `build.compile` in that same step (or directly, with a given artifact) | `verify-input/v1` → `verify-report/v1` |
 | `build.precheck` | before the reviewer | reserved (contract in a later version) |
 | `build.review` | replaces or adds to the default reviewer | reserved |
-| `idea.research` | during `/han:idea` | reserved |
+| `idea.research` | during the first define step | reserved |
 | `release.deliver` | after `done` | reserved |
 
 Reserved slots may already be declared by modules; Han ignores them until their contract exists. When a slot has no selected module, Han uses its own default (for `build.compile`/`build.verify`: nothing beyond the project's tests).
@@ -134,7 +135,7 @@ Runs for different platforms are sequential by default (devices are memory-heavy
 
 ## Gate
 
-The build skill runs the selected modules **once per build round**: in the wave that finishes the last open task, after the tests pass and before the reviewer. For each platform it runs `build.compile` then `build.verify`; verify is skipped for a platform whose compile status is not `ok`. When `build.compile` selects nothing for a platform, the skill builds the artifact with the project's own build command (from the plan or README; asked once and recorded in `decisions.md` if unknown) and passes `--artifact` to verify. `fail` goes back to builders with the report as the round's one fix round, except `fail` with reason `invalid report`, which is a module problem and is shown to the user like `blocked`. `blocked`, a refusal, or output without JSON is shown to the user with the reason; Han never treats it as pass. The user chooses: fix the environment and rerun, or record the skip in `decisions.md`. `skipped` results are mentioned in the build summary.
+The build skill runs the selected modules **once per build round**: in the wave that finishes the last open task, after the tests pass and before the reviewer. For each platform it runs `build.compile` then `build.verify`; verify is skipped for a platform whose compile status is not `ok`. When `build.compile` selects nothing for a platform, the skill builds the artifact with the project's own build command (from the method's how-document or the README; asked once and recorded as a `decision` update if unknown) and passes `--artifact` to verify. `fail` goes back to builders with the report as the round's one fix round, except `fail` with reason `invalid report`, which is a module problem and is shown to the user like `blocked`. `blocked`, a refusal, or output without JSON is shown to the user with the reason; Han never treats it as pass. The user chooses: fix the environment and rerun, or record the skip as a `decision` update (`define update`). `skipped` results are mentioned in the build summary.
 
 ## Writing a module
 

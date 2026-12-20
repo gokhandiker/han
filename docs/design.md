@@ -1,14 +1,15 @@
 # Han design
 
-Han (a Turkish caravanserai-workshop where many crafts work under one roof) is a Claude Code plugin that gives one steady workspace for building AI tools and plugins: an idea becomes a brief, the brief becomes a spec, the spec becomes tasks, and tasks are built and reviewed. Everything except the name is in English. Documents Han writes for a project (brief, spec, plan, tasks, decisions) and chat summaries use the language in settings (`en` default, `tr` optional).
+Han (a Turkish caravanserai-workshop where many crafts work under one roof) is a Claude Code plugin that gives one steady workspace for building AI tools and plugins. Han 0.3 is a **method-agnostic core** plus **method modules**: the core keeps the registry, the phases, the policies and the build flow; how a project is *defined* (interview, documents, approvals) belongs to a method module in the `define` slot. Han ships two: `spec` (brief, spec, plan, tasks; the default) and `quick` (one scope file). Everything except the name is in English. Documents Han writes for a project and chat summaries use the language in settings (`en` default, `tr` optional).
 
-This file is the contract all parts follow. If code and this file disagree, fix one of them in the same change.
+This file is the contract all parts follow. If code and this file disagree, fix one of them in the same change. The define contract (what a method module must provide) is [define.md](define.md); the build-slot module contract is [modules.md](modules.md); the documents of the built-in methods are described by their own guides under `modules/<name>/guides/`.
 
 ## Principles
 
-- **Light spec-driven flow.** Two human gates only: brief approved, spec approved. Small work takes a fast lane (brief → tasks, no spec).
-- **Living documents.** Every build round updates spec, plan and tasks to match the code. Tests and the independent review are the real guard; documents must not drift.
-- **Deterministic checks around the model.** Project creation, registry, document checks and hook context are done by `tools/han.py` (Python ≥ 3.10, stdlib only).
+- **Core knows no method.** `tools/han.py` has no document names, no requirement or task formats, no approval rules: it asks the project's method module (`report`, `gate`, `update`) and mirrors the answer. A test greps the core for method vocabulary.
+- **Light flow, human gates.** The method decides where the human approvals are; the core only refuses to move on without a passing gate.
+- **Living documents.** Every build round keeps the method's documents true to the code, through the method (`define update`). Tests and the independent review are the real guard; documents must not drift.
+- **Deterministic checks around the model.** Project creation, registry, gates, reports and hook context are done by Python (≥ 3.10, stdlib only); the model interviews, writes and judges.
 - **Generic plugin slots.** Han ships with no knowledge of any other plugin. The user registers plugins in `plugins.json`; Han proposes them at the right stage and asks before running one.
 - **Personal and work are separated by policy.** Every project belongs to a root with a kind (`personal` or `work`). Work projects never get public remotes and never get AI attribution in commits.
 - **The repository holds no personal data.** Paths, roots and registered plugins live only in the data home.
@@ -18,9 +19,9 @@ This file is the contract all parts follow. If code and this file disagree, fix 
 ```
 han/                                   (this repository)
   .claude-plugin/plugin.json, marketplace.json
-  skills/idea/SKILL.md                 /han:idea
-  skills/spec/SKILL.md                 /han:spec
-  skills/build/SKILL.md                /han:build
+  skills/idea/SKILL.md                 /han:idea    choose method + lane, create the project, follow the method's idea guide
+  skills/spec/SKILL.md                 /han:spec    follow the method's define guide
+  skills/build/SKILL.md                /han:build   method-agnostic build
   skills/status/SKILL.md               /han:status
   skills/config/SKILL.md               /han:config
   skills/plugins/SKILL.md              /han:plugins
@@ -29,19 +30,19 @@ han/                                   (this repository)
   agents/reviewer.md                   han:reviewer
   hooks/hooks.json                     SessionStart → han.py context
   tools/han.py, tools/test_han.py, tools/fixtures/
-  templates/en/*.md, templates/tr/*.md
+  modules/spec/                        built-in method: han-module.json, tools/method.py, guides/, templates/, tests/
+  modules/quick/                       built-in method: same shape
+  templates/en/, templates/tr/         core project files only: CLAUDE.md, README.md
   defaults/config.json, defaults/plugins.json
-  docs/design.md, docs/modules.md, README.md, LICENSE (MIT), .gitignore
+  docs/design.md, docs/define.md, docs/modules.md, README.md, LICENSE (MIT), .gitignore
 
 ~/.han/                                (data home; override with HAN_HOME)
   config.json  plugins.json  modules.json  projects.json
 
 <root>/<project>/                      (a project Han manages)
-  CLAUDE.md                            project rules for Claude; points to han/
-  README.md
-  .gitignore                           (written by `new` only if absent)
-  han/brief.md  han/spec.md  han/plan.md  han/tasks.md  han/decisions.md
-  han/runs/                            module runs (git-ignored)
+  CLAUDE.md  README.md  .gitignore     written by the core; CLAUDE.md lists the method's documents
+  han/…                                the method's documents (names come from the method; `define report` lists them)
+  han/runs/                            define and module runs (git-ignored)
 ```
 
 Skills, agents and hooks call the tool as `python3 "${CLAUDE_PLUGIN_ROOT}/tools/han.py" <command>`.
@@ -52,6 +53,8 @@ Skills, agents and hooks call the tool as `python3 "${CLAUDE_PLUGIN_ROOT}/tools/
 {
   "language": "en",
   "parallel_devices": false,
+  "default_method": "spec",
+  "disabled_modules": [],
   "roots": [
     {"id": "personal", "path": "~/projects/personal", "kind": "personal", "description": "Personal projects"},
     {"id": "work", "path": "~/projects/work", "kind": "work", "description": "Work projects"}
@@ -63,27 +66,27 @@ Skills, agents and hooks call the tool as `python3 "${CLAUDE_PLUGIN_ROOT}/tools/
 }
 ```
 
-- `language`: `en` | `tr`.
-- `parallel_devices`: `false` by default; `true` lets `/han:build` run module steps for several platforms in parallel (settable with `config set parallel_devices true|false`).
-- `roots`: where projects are created. `id` matches `^[a-z0-9][a-z0-9-]*$`; `path` may start with `~`; `kind` is `personal` | `work`. The defaults are placeholders; `/han:config` asks the user for real roots on first use.
-- `policies.<kind>.git_email`: when set, `new` writes it as the repo-local `user.email`; `null` leaves git config alone.
-- `ai_attribution`: when false, commits made by Han's build flow carry no AI co-author or "generated with" lines.
+- `language`: `en` | `tr`. `parallel_devices`: `true` lets `/han:build` run module steps for several platforms in parallel.
+- `default_method`: the method `new` uses without `--method`; must be a registered, enabled method (`config set default_method NAME` checks).
+- `disabled_modules`: built-in modules switched off with `module disable`; a disabled method cannot be chosen for new projects, and a project using it is refused with a hint until it is enabled.
+- `roots`: where projects are created. `id` matches `^[a-z0-9][a-z0-9-]*$`; `path` may start with `~`; `kind` is `personal` | `work`. The defaults are placeholders; `/han:config` asks for real roots on first use.
+- `policies.<kind>.git_email`: when set, `new` writes it as the repo-local `user.email`. `ai_attribution`: when false, commits made by the build flow carry no AI co-author or "generated with" lines.
 
 ## Projects: `projects.json`
 
 ```json
 [{"name": "my-tool", "path": "/abs/path/my-tool", "root": "personal", "kind": "personal",
-  "lane": "full", "phase": "idea", "language": "en", "created": "YYYY-MM-DD", "updated": "YYYY-MM-DD",
+  "method": "spec", "lane": "standard", "phase": "define", "stage": "brief-approved",
+  "status_line": "brief approved", "next": {"text": "Run /han:spec …", "command": "/han:spec"},
+  "language": "en", "created": "YYYY-MM-DD", "updated": "YYYY-MM-DD",
   "platforms": [], "platforms_manual": false, "module_prefs": {}}]
 ```
 
-- `name` matches `^[a-z0-9][a-z0-9-]*$` and is unique.
-- `language`: `en` | `tr`, fixed when the project is created (`new --language`, default from config). All project documents are written in, and checked against, this language, never the current global config; changing the global language does not affect existing projects. Projects without the field fall back to the global config language.
-- `platforms`: subset of `android, ios, web, desktop, cli, library`, detected by `platforms` (once by `new`); `platforms_manual: true` after `platforms --set`, which detection never overwrites. `module_prefs`: `{slot: [module names, preferred first]}`. Entries without these fields count as empty.
-- `lane`: `full` (brief → spec → plan/tasks → build) or `fast` (brief → tasks → build).
-- `phase`: `idea` → `brief-approved` → `spec-approved` → `building` → `done`; also `parked`, `dropped`. Fast lane skips `spec-approved`.
-- Phase rules: forward moves may not skip a phase; backward moves are allowed. From `parked`/`dropped` you resume at `idea` or `brief-approved` only (never directly further). `done` requires `open_tasks == 0` in tasks.md (the `build` check's open-task count); the error names the open count.
-- `next` step by phase: idea → `/han:idea` (finish brief); brief-approved → `/han:spec` (full) or `/han:build` (fast); spec-approved/building → `/han:build`; done/parked/dropped → none.
+- `name` matches `^[a-z0-9][a-z0-9-]*$` and is unique. `language` is fixed at `new`.
+- `method`: the define module chosen at `new`, never changed afterwards (it would orphan the documents). `lane`: opaque, from the method (the spec method offers `standard` and `fast`). `stage`: the method's own current step, opaque to the core. `status_line` and `next` are a cache of the last method report so `list`, `where`, `status` and the session hook never run a module.
+- `phase` is the core's: `define` → `building` → `done`, plus `parked` and `dropped`. Details in [define.md](define.md) (Lifecycle).
+- `platforms`, `module_prefs`: see [modules.md](modules.md).
+- Entries written by Han 0.2 (no `method`) are read as method `spec`: the old phase becomes the stage, `full` becomes `standard`.
 
 ## Plugins: `plugins.json`
 
@@ -94,7 +97,7 @@ Ships as `[]`. Each entry:
   "name": "example",
   "command": "/example:run",
   "summary": "What it does, one sentence.",
-  "stages": ["idea", "spec", "build", "release"],
+  "stages": ["define", "build", "release"],
   "use_when": "Concrete trigger.",
   "avoid_when": "When not to use it.",
   "kinds": ["personal", "work"],
@@ -103,81 +106,61 @@ Ships as `[]`. Each entry:
 }
 ```
 
-- `summary`, `use_when` and `avoid_when` are at most 160 characters each; `add` rejects longer values.
-- `name` matches `^[a-z0-9][a-z0-9-]*$`; `command` matches `^/[a-z0-9-]+(:[a-z0-9-]+)?$`; `stages` ⊆ {idea, spec, build, release}; `kinds` ⊆ {personal, work}.
-- Han only proposes a plugin whose stage matches the current phase and whose `kinds` include the project kind, and always asks before running it.
+- `summary`, `use_when` and `avoid_when` are at most 160 characters each.
+- `name` matches `^[a-z0-9][a-z0-9-]*$`; `command` matches `^/[a-z0-9-]+(:[a-z0-9-]+)?$`; `stages` ⊆ {define, build, release} ∪ the `plugin_stages` declared by registered and built-in methods (the `spec` method declares `idea` and `spec`); `kinds` ⊆ {personal, work}. `define` covers any step of a project's define phase; `idea` and `spec` are older, narrower names.
+- Han only proposes a plugin whose stage matches the project's phase and stage and whose `kinds` include the project kind, and always asks before running it.
 
-## Modules
+## Modules and methods
 
-Platform- and tool-specific steps (compile, verify on a device) live in separate module plugins that fill slots and talk to Han through files. Han names no module; the user registers them (`modules.json`, `/han:modules`). The full contract (manifest, slots, selection, run folders, report formats) is in [modules.md](modules.md).
+Two kinds of module fill slots and talk to the core only through JSON files:
+- **Method modules** (slot `define`): own the define phase of a project. Built-ins are registered automatically from `modules/*/han-module.json` and can be disabled but not removed. Contract: [define.md](define.md).
+- **Build modules** (`build.compile`, `build.verify`): platform-specific steps, registered by the user. Contract: [modules.md](modules.md).
 
-## Documents and `check`
+Han names no third-party module; the user registers them (`modules.json`, `/han:modules`).
 
-Templates live in `templates/<lang>/` (`brief.md`, `spec.md`, `plan.md`, `tasks.md`, `decisions.md`, `CLAUDE.md`, `README.md`). Required `## ` headings, in order:
+## Lifecycle and gates
 
-| File | en | tr |
-|---|---|---|
-| brief | Problem · Users · Success signal · Non-goals · Risks and assumptions · Alternatives · Decision | Sorun · Kullanıcılar · Başarı işareti · Kapsam dışı · Riskler ve varsayımlar · Alternatifler · Karar |
-| spec | Overview · Requirements · Non-functional · Open questions | Genel bakış · Gereksinimler · İşlevsel olmayan · Açık sorular |
-| plan | Approach · Components · Decisions · Testing · Risks | Yaklaşım · Bileşenler · Kararlar · Test · Riskler |
-| tasks | Tasks | Görevler |
-
-Conventions (language-independent tokens):
-- Every document's second line is `Status: draft` or `Status: approved` (the word `Status:` is used in both languages).
-- Brief Decision section contains one of `go`, `park`, `drop` as a line `Decision: go|park|drop`.
-- Requirements are `### R<n> <title>` under Requirements; each has at least one scenario line starting `- WHEN ` with ` THEN ` later on the same line (`- WHEN`/`THEN` are used in both languages).
-- Open items are marked `[QUESTION]` anywhere in spec or plan.
-- Tasks are `- [ ] T<n> <text>` or `- [x] T<n> <text>` (an optional colon after the id, `T<n>: <text>`, is accepted); optional `[P]` right after the id marks a task that can run in parallel; requirement references are `(R1, R3)` at the end of the line.
-
-`han.py check --project NAME --stage brief|spec|build` rules:
-1. `brief`: brief.md exists, has the required headings in order, a `Status:` line and a `Decision:` line.
-2. `spec` (full lane): rule 1 passes with `Status: approved` and `Decision: go`; spec.md, plan.md, tasks.md exist with required headings; spec.md has ≥ 1 requirement (`spec.md: no requirements`) and tasks.md has ≥ 1 task (`tasks.md: needs at least one task`), so an untouched template fails; every requirement has ≥ 1 scenario; requirement ids are unique; task ids are unique (duplicate id is an error); a list line starting `- [ ] T` / `- [x] T` that does not parse as a task is a warning; every task reference points to an existing requirement; every requirement is referenced by ≥ 1 task (otherwise a warning, not an error).
-3. `build`: full lane → rule 2 passes, spec and plan have `Status: approved`, and contain no `[QUESTION]`; fast lane → brief approved with `Decision: go` and tasks.md exists with ≥ 1 task. Also reports open task count.
-Output `{"ok": bool, "errors": [...], "warnings": [...], "open_tasks": n}`; exit 1 when not ok.
+The core's phases and what moves a project between them are defined in [define.md](define.md): `define` stages belong to the method (the core asks the module's `gate`), `building` requires the method's report to say `ready` and a passing gate, `done` requires every task done and a passing gate. `check --name N [--to T]` is a dry run of the gate (and prints the report's errors, warnings and open counts), `phase --name N --to define:<stage>|building|done|parked|dropped|resume [--approved]` performs the move. `--approved` is the user's explicit approval, passed only after the model has asked: the module refuses an approval stage without it.
 
 ## CLI: `tools/han.py`
 
-JSON on stdout for every command except `context`; errors to stderr. Exit 1 on validation failure, 2 on usage/environment errors; I/O errors (`OSError`, including a missing `git` executable) print a clear message and exit 2.
+JSON on stdout for every command except `context`; errors to stderr. Exit 1 on validation failure or refusal, 2 on usage/environment errors, 3 when a module is blocked or unavailable; I/O errors (`OSError`, including a missing `git` executable) print a clear message and exit 2.
 
 | Command | Behaviour |
 |---|---|
 | `init` | Create data home; copy `defaults/config.json` and `defaults/plugins.json` if missing; create `projects.json` and `modules.json` as `[]`. Idempotent. |
-| `config get [key]` / `config set <key> <value>` | `language` ∈ {en, tr}; `parallel_devices` ∈ {true, false}. Nested keys with dots for policies, e.g. `policies.work.git_email`. |
-| `root add --id ID --path PATH --kind personal\|work [--description TEXT]` / `root remove --id ID` / `root list` | Manage roots; `add` expands `~`, normalises the path (`os.path.normpath`), rejects a path that exists but is not a directory (exit 1), requires the parent of the path to exist (creates the root folder itself if missing). |
-| `new --name NAME --root ID [--lane full\|fast] [--language en\|tr]` | Refuse if the name exists in projects.json or the folder exists and is non-empty. Create `<root path>/<name>/`, copy templates for the language (fast lane: no spec.md/plan.md), replace `{{name}}`, `{{date}}`, `{{kind}}` placeholders, `git init -b main`, set `user.email` when the policy has `git_email`, register the project with `phase: idea`. Write a minimal `.gitignore` if the project has none (`.DS_Store`, `.env`, `.env.*`, `*.pem`, `*.key`, `__pycache__/`, `node_modules/`, `build/`, `dist/`, `.venv/`, `han/runs/`) and detect platforms once. Print the project entry plus `docs_dir`. |
-| `list` | All projects with `phase`, `lane`, `kind`, `path` and `next`. |
-| `where [--cwd PATH]` | The project whose path contains cwd (default: current directory), or `null`. |
-| `phase --project NAME --set PHASE` | Validate the transition order (backward moves and `parked`/`dropped` allowed; forward moves must not skip a gate: `spec-approved` and `building` require `check` for that stage to pass; `done` requires no open tasks). Updates `updated`. |
-| `check --project NAME --stage STAGE` | See above. |
-| `plugin add --file PATH` / `plugin remove --name NAME` / `plugin list` | `add` validates one entry (JSON object in the file), sets `added`, replaces an entry with the same name. |
-| `platforms --project NAME [--set p1,p2]` | Detect the project's platforms (or store a manual list) and print `{project, platforms, manual}`. See modules.md. |
-| `module add --path DIR` / `module list` / `module remove --name NAME` / `module check --name NAME [--report FILE --slot SLOT]` | Module registry in `modules.json`; `add` validates `han-module.json` (exit 1 on errors) and stores it (re-run `add` after updating a module); `list` and `check` flag `stale` modules; `check` re-validates and optionally validates a report. |
-| `module select --project NAME --slot SLOT` / `module prefer --project NAME --slot SLOT --name MODULE` | Per-module selection with reasons and per-platform status (`selected`, `ambiguous`, `unavailable`, `none`); `prefer` stores the user's choice in `module_prefs`. |
-| `module run --project NAME --slot SLOT --platform P [--artifact TYPE:PATH[:APP_ID]] [--launch-activity A \| --launch-deeplink URL] [--run ID]` | Run the selected module in `han/runs/<run>/<slot>-<platform>/`, validate its report, append to `han/runs/index.jsonl`. Exit 0 pass/ok/skipped, 1 fail (or nothing selected, or ambiguous), 3 blocked or module unavailable/stale. Refusals also print `{"status": "refused", "reason": …}`. |
-| `contract validate --contract NAME/v1 --file FILE` | Validate a contract file (`compile-input`, `compile-report`, `verify-input`, `verify-report`). |
-| `context [--cwd PATH]` | For the SessionStart hook. Plain text ≤ 2,000 characters. If cwd is inside a project: one line with project name, kind, lane, phase and next step. If plugins are registered: a compact list (`- /cmd — stages — use when …; avoid when …; kinds …; cost …`; `use_when` and `avoid_when` are each clipped to 160 characters individually so every line keeps command, stages, kinds and cost; when the 2,000-character total is reached the list ends with `… N more`) filtered to the project's kind when inside a project. Prints nothing when there is no project and no plugin, and never fails the session: exit 0 on any error, including bad flags. A missing data home or data file is silent (nothing on stderr); other errors, such as invalid JSON, print a message to stderr. |
-| `policy --project NAME` | Print the effective policy for the project's kind (used by the build skill before commit and push). |
+| `config get [key]` / `config set <key> <value>` | `language`, `parallel_devices`, `default_method`, and `policies.<kind>.<field>` (dotted). |
+| `root add --id ID --path PATH --kind personal\|work [--description TEXT]` / `root remove --id ID` / `root list` | Manage roots; `add` expands `~`, normalises the path, rejects a path that exists but is not a directory, requires the parent to exist. |
+| `new --name N --root R [--method M] [--lane L] [--language en\|tr]` | Refuse if the name exists or the folder is non-empty. Create the folder, `git init -b main`, set `user.email` per policy, run the method's `scaffold`, write the core `CLAUDE.md`, `README.md` and `.gitignore`, detect platforms, register the project. Prints the entry plus `docs_dir`, `docs` (from the method's report) and absolute `guides`. |
+| `list` / `where [--cwd PATH]` | All projects with `phase`, `stage`, `method`, `lane`, `kind`, `path` and `next`; the project containing cwd, or `null`. |
+| `phase --name N --to TARGET [--approved]` | See Lifecycle. Replaces the 0.2 `phase --set`. |
+| `check --name N [--to T]` | Dry run of the gate for T (`define:<stage>` names are given without the prefix, plus `build` and `done`); without `--to`, the current report's gate. `--stage` is a deprecated alias of `--to`. |
+| `define methods` | The registered methods with summary, lanes, default lane, `default`, `disabled`, guide paths. |
+| `define report --name N` | The method's `define-report/v1` (stage, ready, requirements with acceptance ids, tasks, docs, next). |
+| `define guide --name N [--which idea\|define]` | `{path, content}` of the method's guide; exit 1 when the method has none of that kind. |
+| `define gate --name N --to T [--approved]` | The module's gate verdict. |
+| `define update --name N --file actions.json` | Apply `task_done`, `task_reopen`, `decision` and `note` actions through the module. |
+| `plugin add --file PATH` / `plugin remove --name NAME` / `plugin list` | Advisory plugins. |
+| `platforms --project N [--set p1,p2]` | Detect (or set) the project's platforms. |
+| `module add\|list\|remove\|check\|select\|prefer\|run\|disable\|enable …` | Module registry, selection and runs; see [modules.md](modules.md) and [define.md](define.md). |
+| `contract validate --contract NAME/v1 --file FILE` | Validate a contract file (build slots and define contracts). |
+| `context [--cwd PATH]` | For the SessionStart hook: plain text ≤ 2,000 characters, one line for the project (name, kind, method, lane, phase, stage, status line, next text) and the registered plugins filtered to its kind. Never runs a module, never fails the session. |
+| `policy --project N` | The effective policy for the project's kind. |
 
 ## Flow
 
-**idea** (`/han:idea [idea text]`): `init` → if roots are placeholders, run the config flow first → interview with one decision per question (AskUserQuestion, multiple choice where possible) until the brief can be written: problem, users, success signal, non-goals, risks, alternatives → ask root (personal or work root) and lane (fast for small, single-sitting work) → `new` → write brief.md from the template → show it → on approval set `Status: approved` and `Decision`, `check --stage brief`, `phase --set brief-approved` (or `parked`/`dropped`). If a registered plugin matches stage `idea` and kind, propose it with its command and cost and run it only if the user agrees.
+**idea** (`/han:idea [idea text]`): `init` → roots (config flow if placeholders) → choose the method (`define methods`; default from config; `quick` offered for small work) and lane → root and name → `new` → `define guide --which idea` and follow it: the method's guide interviews, writes the first documents, dry-runs the gate and, after the user's explicit yes, runs `phase … --approved`.
 
-**spec** (`/han:spec [project]`): resolve project (`where`, else ask) → write spec.md (WHAT only), with `[QUESTION]` markers → ask the open questions one decision at a time, resolve markers → write plan.md (HOW) and tasks.md (ordered; `[P]` for independent tasks; each references requirements) → `check --stage spec` → show summary → on approval set `Status: approved` in spec and plan, `check --stage build`, `phase --set spec-approved`.
+**spec** (`/han:spec [project]`): `define report` → `define guide --which define` and follow it. A method without a define guide says so and the skill points to `/han:build` when the report is `ready`.
 
-**build** (`/han:build [project] [T-ids]`): `check --stage build` must pass → `phase --set building` → group open tasks into waves (all `[P]` tasks of a wave in one message as parallel `han:builder` agents; others in order) → each builder gets the project path, task text, referenced requirements, plan excerpt path and the files it owns → run the project's tests → run selected modules once per build round, in the wave that finishes the last open task (`build.compile`, `build.verify`; see modules.md) → `han:reviewer` reviews the diff against spec and plan (read-only) → send findings to a builder once → mark tasks `[x]`, update spec/plan where the code made a decision, append decisions.md → `policy` → commit with the policy (no AI attribution when false; never push to a public remote for work) → when all tasks are done, `phase --set done` after the user confirms.
+**build** (`/han:build [project] [task ids]`): `define report`; the project must be in phase `building` (or `define` and `ready`, then `check --to build` and `phase --to building`) → waves from the open tasks (`parallel`, `owns` overlaps split waves) → one `han:builder` per task (task, referenced requirements with acceptance ids, the how-document to read in full) → project tests → build modules once per round (see modules.md) → `han:reviewer` against all requirements' acceptance ids (with the method's read-only context documents) → one fix round → `define update` marks tasks done and records decisions, then the method's build guide (if any) updates the documents to match the code → commit under the policy → `check --to done`, user confirms, `phase --to done`.
 
-**status** (`/han:status`): `list`, show a table and the next step for each active project.
-
-**plugins** (`/han:plugins [list|add <plugin>|remove <name>]`): `add` reads the installed plugin's skill descriptions (the user names it; Claude reads them from the plugin's files), drafts an entry, shows it, writes it to a temp file and runs `plugin add --file` after approval.
-
-**modules** (`/han:modules [list|add <path>|remove <name>|check <name>]`): wraps the `module` commands.
-
-**config** (`/han:config`): show settings, set language, add/remove roots, set policies.
+**status**, **plugins**, **modules**, **config**: thin wrappers over `list`, `plugin`, `module` and `config`.
 
 ## Agents
 
-- `han:builder` — model `sonnet`, effort `medium`. Tools: Read, Edit, Write, Bash, Grep, Glob. Implements only its task inside the project path, writes or updates tests, runs them, does not commit, does not push, does not edit han/ documents (the coordinator does).
-- `han:reviewer` — model `sonnet`, effort `medium`. Tools: Read, Grep, Glob. Read-only review of the change against spec and plan: unmet requirement scenarios, bugs, missing tests, scope creep. Findings ranked, each with file:line and the requirement id.
+- `han:builder` — model `sonnet`, effort `medium`. Tools: Read, Edit, Write, Bash, Grep, Glob. Implements only its task inside the project path, writes or updates tests for its acceptance items, runs them, does not commit and does not edit the project's documents.
+- `han:reviewer` — model `sonnet`, effort `medium`. Tools: Read, Grep, Glob. Read-only review of the change against the requirements' acceptance ids and the how-document: unmet items, bugs, missing tests, scope creep. Findings ranked, each with file:line and the acceptance id.
 
 ## Privacy
 

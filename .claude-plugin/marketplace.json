@@ -8,7 +8,7 @@
     {
       "name": "han",
       "source": "./",
-      "description": "Workspace for building AI tools: idea, brief, spec, plan, tasks, build and review, with personal/work policies"
+      "description": "Workspace for building AI tools: pluggable define methods, build waves, review and modules, with personal/work policies"
     }
   ]
 }

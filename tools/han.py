@@ -8,8 +8,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +24,16 @@ LANGS = ("en", "tr")
 KINDS = ("personal", "work")
 STAGES = ("idea", "spec", "build", "release")
 COSTS = ("low", "medium", "high")
+PLATFORMS = ("android", "ios", "web", "desktop", "cli", "library")
+OSES = ("darwin", "linux", "windows")
+ARTIFACT_TYPES = ("apk", "aab", "app", "ipa", "url", "dir", "file")
+SLOT_CONTRACTS = {"build.compile": ("compile-input/v1", "compile-report/v1"),
+                  "build.verify": ("verify-input/v1", "verify-report/v1")}
+SLOTS = tuple(SLOT_CONTRACTS) + ("build.precheck", "build.review", "idea.research", "release.deliver")
+CONTRACTS = ("compile-input/v1", "compile-report/v1", "verify-input/v1", "verify-report/v1")
+COMPILE_STATUSES = ("ok", "fail", "blocked", "skipped")
+VERIFY_STATUSES = ("pass", "fail", "blocked", "skipped")
+STEP_STATUSES = ("pass", "warn", "fail", "blocked", "skipped")
 PHASES = ("idea", "brief-approved", "spec-approved", "building", "done")
 SIDE_PHASES = ("parked", "dropped")
 CONTEXT_LIMIT = 2000
@@ -36,6 +48,7 @@ node_modules/
 build/
 dist/
 .venv/
+han/runs/
 """
 
 HEADINGS = {
@@ -119,6 +132,7 @@ def load_config():
     cfg = read_json(data_home() / "config.json")
     if not isinstance(cfg, dict):
         raise Fail("config.json must be an object", 2)
+    cfg.setdefault("parallel_devices", False)
     return cfg
 
 
@@ -171,9 +185,10 @@ def cmd_init(args):
             continue
         shutil.copyfile(src, target)
         created.append(fname)
-    if not (home / "projects.json").exists():
-        write_json(home / "projects.json", [])
-        created.append("projects.json")
+    for fname in ("projects.json", "modules.json"):
+        if not (home / fname).exists():
+            write_json(home / fname, [])
+            created.append(fname)
     out({"data_home": str(home), "created": created, "missing_defaults": missing})
     return 0
 
@@ -213,10 +228,14 @@ def cmd_config(args):
         if args.value not in LANGS:
             raise Fail(f"language must be one of {', '.join(LANGS)}")
         cfg["language"] = args.value
+    elif parts == ["parallel_devices"]:
+        if args.value.lower() not in ("true", "false"):
+            raise Fail("parallel_devices must be true or false")
+        cfg["parallel_devices"] = args.value.lower() == "true"
     elif len(parts) == 3 and parts[0] == "policies" and parts[1] in KINDS and parts[2] in POLICY_FIELDS:
         cfg.setdefault("policies", {}).setdefault(parts[1], {})[parts[2]] = parse_policy_value(parts[2], args.value)
     else:
-        raise Fail(f"cannot set {args.key!r}; settable: language, policies.<personal|work>.<{'|'.join(POLICY_FIELDS)}> (use `root` for roots)")
+        raise Fail(f"cannot set {args.key!r}; settable: language, parallel_devices, policies.<personal|work>.<{'|'.join(POLICY_FIELDS)}> (use `root` for roots)")
     write_json(data_home() / "config.json", cfg)
     out({"ok": True, "key": args.key})
     return 0
@@ -321,7 +340,8 @@ def cmd_new(args):
             shutil.rmtree(proj, ignore_errors=True)
         raise
     entry = {"name": name, "path": str(proj), "root": args.root, "kind": kind, "lane": args.lane,
-             "phase": "idea", "language": lang, "created": date, "updated": date}
+             "phase": "idea", "language": lang, "created": date, "updated": date,
+             "platforms": detect_platforms(proj), "platforms_manual": False, "module_prefs": {}}
     projects.append(entry)
     write_json(data_home() / "projects.json", projects)
     out({**entry, "docs_dir": str(docs)})
@@ -638,6 +658,908 @@ def cmd_plugin(args):
     return 0
 
 
+# ---- platforms ----
+
+DETECT_SKIP = {"node_modules", "build", ".git", ".gradle", "Pods", ".venv", "venv", "target", "dist", "DerivedData",
+               ".dart_tool", "vendor"}
+WEB_MARKERS = ("react", "vue", "svelte", "next", "vite", "angular", "astro")
+
+
+def scan_files(root, max_depth=3):
+    """Yield (depth, is_dir, path) for entries in folders up to max_depth levels below root, skipping DETECT_SKIP."""
+    root = Path(root)
+    for dirpath, dirnames, filenames in os.walk(root):
+        depth = len(Path(dirpath).relative_to(root).parts)
+        dirnames[:] = sorted(d for d in dirnames if d not in DETECT_SKIP)
+        for d in list(dirnames):
+            yield depth + 1, True, Path(dirpath) / d
+            if d.endswith((".xcodeproj", ".xcworkspace")):
+                dirnames.remove(d)
+        for f in sorted(filenames):
+            yield depth + 1, False, Path(dirpath) / f
+        if depth >= max_depth:
+            dirnames[:] = []
+
+
+def read_text_safe(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def detect_platforms(project_path):
+    found = set()
+    entries = list(scan_files(project_path))
+    go_main_cache = []
+
+    def go_main():
+        if not go_main_cache:
+            go_main_cache.append(any(not isdir and p.suffix == ".go" and re.search(r"^package main\b", read_text_safe(p), re.M)
+                                     for _, isdir, p in entries))
+        return go_main_cache[0]
+
+    for _, isdir, p in entries:
+        name = p.name
+        if isdir:
+            if name.endswith((".xcodeproj", ".xcworkspace")):
+                found.add("ios")
+            continue
+        if name == "AndroidManifest.xml":
+            found.add("android")
+        elif name in ("build.gradle", "build.gradle.kts"):
+            if re.search(r"com\.android\.(application|library)", read_text_safe(p)):
+                found.add("android")
+        elif name == "Package.swift":
+            if re.search(r"\.iOS\s*\(", read_text_safe(p)):
+                found.add("ios")
+        elif name == "package.json":
+            try:
+                pkg = json.loads(read_text_safe(p))
+            except json.JSONDecodeError:
+                continue
+            deps = {}
+            if isinstance(pkg, dict):
+                for key in ("dependencies", "devDependencies", "peerDependencies"):
+                    if isinstance(pkg.get(key), dict):
+                        deps.update(pkg[key])
+            if any(m in deps for m in WEB_MARKERS):
+                found.add("web")
+        elif name == "pyproject.toml":
+            text = read_text_safe(p)
+            found.add("cli" if re.search(r"^\[(project|tool\.poetry)\.scripts\]", text, re.M) else "library")
+        elif name == "setup.py":
+            text = read_text_safe(p)
+            found.add("cli" if re.search(r"entry_points|console_scripts", text) else "library")
+        elif name == "go.mod":
+            found.add("cli" if go_main() else "library")
+        elif name == "Cargo.toml":
+            text = read_text_safe(p)
+            has_bin = re.search(r"^\[\[bin\]\]", text, re.M) or (p.parent / "src" / "main.rs").is_file()
+            found.add("cli" if has_bin else "library")
+    return [x for x in PLATFORMS if x in found]
+
+
+def set_project_fields(name, **fields):
+    projects = load_projects()
+    p = next((x for x in projects if x.get("name") == name), None)
+    if p is None:
+        raise Fail(f"unknown project {name!r}")
+    p.update(fields)
+    write_json(data_home() / "projects.json", projects)
+    return p
+
+
+def cmd_platforms(args):
+    p = find_project(args.project)
+    if args.set is not None:
+        wanted = [x.strip() for x in args.set.split(",") if x.strip()]
+        bad = [x for x in wanted if x not in PLATFORMS]
+        if bad:
+            raise Fail(f"unknown platform(s) {', '.join(bad)}; known: {', '.join(PLATFORMS)}")
+        platforms = [x for x in PLATFORMS if x in wanted]
+        set_project_fields(p["name"], platforms=platforms, platforms_manual=True)
+        out({"project": p["name"], "platforms": platforms, "manual": True})
+        return 0
+    if p.get("platforms_manual"):
+        out({"project": p["name"], "platforms": p.get("platforms", []), "manual": True})
+        return 0
+    platforms = detect_platforms(p["path"])
+    set_project_fields(p["name"], platforms=platforms, platforms_manual=False)
+    out({"project": p["name"], "platforms": platforms, "manual": False})
+    return 0
+
+
+# ---- contracts ----
+
+def inside(path, base):
+    try:
+        p, b = os.path.realpath(path), os.path.realpath(base)
+        return os.path.commonpath([p, b]) == b
+    except ValueError:
+        return False
+
+
+def check_path(label, value, errors, out_dir=None, allow_null=False):
+    if value is None and allow_null:
+        return
+    if not isinstance(value, str) or not os.path.isabs(value):
+        errors.append(f"{label} must be an absolute path")
+    elif out_dir and not inside(value, out_dir):
+        errors.append(f"{label} must be inside out_dir")
+
+
+def check_artifact(label, a, errors):
+    if not isinstance(a, dict):
+        errors.append(f"{label} must be an object")
+        return
+    if a.get("type") not in ARTIFACT_TYPES:
+        errors.append(f"{label}.type must be one of {list(ARTIFACT_TYPES)}")
+    elif a["type"] == "url":
+        if not isinstance(a.get("path"), str) or not a["path"]:
+            errors.append(f"{label}.path must be a non-empty string")
+    else:
+        check_path(f"{label}.path", a.get("path"), errors)
+    if a.get("app_id") is not None and not isinstance(a.get("app_id"), str):
+        errors.append(f"{label}.app_id must be a string or null")
+
+
+def require_str(obj, key, errors, allow_null=False):
+    v = obj.get(key)
+    if v is None and allow_null:
+        return
+    if not isinstance(v, str):
+        errors.append(f"{key} must be a string" + (" or null" if allow_null else ""))
+
+
+def common_input(obj, errors):
+    check_path("project", obj.get("project"), errors)
+    check_path("out_dir", obj.get("out_dir"), errors)
+    if obj.get("platform") not in PLATFORMS:
+        errors.append(f"platform must be one of {list(PLATFORMS)}")
+
+
+def validate_contract(name, obj, out_dir=None):
+    if name not in CONTRACTS:
+        raise Fail(f"unknown contract {name!r}; known: {', '.join(CONTRACTS)}")
+    errors = []
+    if not isinstance(obj, dict):
+        return ["contract file must be a JSON object"]
+    if obj.get("contract") != name:
+        errors.append(f"contract must be {name!r}")
+    if name == "compile-input/v1":
+        common_input(obj, errors)
+        require_str(obj, "variant", errors, allow_null=True)
+    elif name == "compile-report/v1":
+        if obj.get("status") not in COMPILE_STATUSES:
+            errors.append(f"status must be one of {list(COMPILE_STATUSES)}")
+        if obj.get("platform") not in PLATFORMS:
+            errors.append(f"platform must be one of {list(PLATFORMS)}")
+        arts = obj.get("artifacts")
+        if not isinstance(arts, list):
+            errors.append("artifacts must be a list")
+        else:
+            for i, a in enumerate(arts):
+                check_artifact(f"artifacts[{i}]", a, errors)
+            if obj.get("status") == "ok" and not arts:
+                errors.append("status ok needs at least one artifact")
+        if "log" in obj:
+            check_path("log", obj["log"], errors, out_dir, allow_null=True)
+        require_str(obj, "summary", errors)
+    elif name == "verify-input/v1":
+        common_input(obj, errors)
+        arts = obj.get("artifacts")
+        if not isinstance(arts, list):
+            errors.append("artifacts must be a list")
+        else:
+            for i, a in enumerate(arts):
+                check_artifact(f"artifacts[{i}]", a, errors)
+        launch = obj.get("launch")
+        if not isinstance(launch, dict):
+            errors.append("launch must be an object")
+        else:
+            for k in ("activity", "deeplink"):
+                if launch.get(k) is not None and not isinstance(launch.get(k), str):
+                    errors.append(f"launch.{k} must be a string or null")
+        s = obj.get("settle_s")
+        if isinstance(s, bool) or not isinstance(s, (int, float)) or s < 0:
+            errors.append("settle_s must be a number >= 0")
+    else:
+        if obj.get("status") not in VERIFY_STATUSES:
+            errors.append(f"status must be one of {list(VERIFY_STATUSES)}")
+        if obj.get("platform") not in PLATFORMS:
+            errors.append(f"platform must be one of {list(PLATFORMS)}")
+        dev = obj.get("device")
+        if dev is not None:
+            if not isinstance(dev, dict):
+                errors.append("device must be an object or null")
+            else:
+                for k in ("id", "name", "os_version"):
+                    if k in dev and dev[k] is not None and not isinstance(dev[k], str):
+                        errors.append(f"device.{k} must be a string")
+        steps = obj.get("steps")
+        if not isinstance(steps, list):
+            errors.append("steps must be a list")
+        else:
+            for i, s in enumerate(steps):
+                if not isinstance(s, dict) or not isinstance(s.get("name"), str) or s.get("status") not in STEP_STATUSES:
+                    errors.append(f"steps[{i}] needs a string name and status in {list(STEP_STATUSES)}")
+                    continue
+                if "detail" in s and not isinstance(s["detail"], str):
+                    errors.append(f"steps[{i}].detail must be a string")
+                d = s.get("duration_s")
+                if "duration_s" in s and (isinstance(d, bool) or not isinstance(d, (int, float)) or d < 0):
+                    errors.append(f"steps[{i}].duration_s must be a number >= 0")
+        shots = obj.get("screenshots", [])
+        if not isinstance(shots, list):
+            errors.append("screenshots must be a list")
+        else:
+            for i, s in enumerate(shots):
+                check_path(f"screenshots[{i}]", s, errors, out_dir)
+        crashes = obj.get("crashes", [])
+        if not isinstance(crashes, list):
+            errors.append("crashes must be a list")
+        else:
+            for i, c in enumerate(crashes):
+                if not isinstance(c, dict) or not all(isinstance(c.get(k), str) for k in ("type", "process", "summary")):
+                    errors.append(f"crashes[{i}] needs string type, process and summary")
+        if obj.get("status") == "pass" and isinstance(steps, list) and isinstance(crashes, list):
+            if not steps:
+                errors.append("status pass needs at least one step")
+            if crashes:
+                errors.append("status pass cannot have crashes")
+            bad = [x.get("name") for x in steps if isinstance(x, dict) and x.get("status") in ("fail", "blocked")]
+            if bad:
+                errors.append(f"status pass cannot have failed or blocked steps ({', '.join(map(str, bad))})")
+        if "log" in obj:
+            check_path("log", obj["log"], errors, out_dir, allow_null=True)
+        require_str(obj, "summary", errors)
+    return errors
+
+
+def cmd_contract(args):
+    obj = read_json_file(args.file)
+    errors = validate_contract(args.contract, obj)
+    out({"ok": not errors, "contract": args.contract, "errors": errors})
+    return 0 if not errors else 1
+
+
+def read_json_file(path):
+    try:
+        return json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except OSError as e:
+        raise Fail(f"cannot read {path}: {e}")
+    except json.JSONDecodeError as e:
+        raise Fail(f"{path} is not valid JSON: {e}")
+
+
+# ---- modules: manifest and registry ----
+
+PLACEHOLDER_RE = re.compile(r"\$?\{[^{}]*\}")
+ALLOWED_PLACEHOLDERS = ("${MODULE_ROOT}", "{input}", "{output}")
+TOKEN_RE = re.compile(r"\$\{MODULE_ROOT\}|\{input\}|\{output\}")
+MODULE_ROOT_PREFIX = "${MODULE_ROOT}/"
+BARE_CMD_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
+SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$")
+DEFAULT_TIMEOUT_S = 1800
+MANIFEST_KEYS = {"schema", "name", "version", "summary", "slots"}
+SLOT_KEYS = {"slot", "platforms", "os", "requires", "entry", "timeout_s", "auto", "cost", "kinds", "roots"}
+ENTRY_KEYS = {"type", "argv"}
+REQUIRE_KEYS = {"bin", "sdk_subdir", "hint"}
+
+
+def unknown_keys(obj, allowed, label=""):
+    extra = sorted(k for k in obj if k not in allowed)
+    return [f"{label}unknown key {k!r}" for k in extra]
+
+
+def validate_manifest(m):
+    errors = []
+    if not isinstance(m, dict):
+        return ["manifest must be a JSON object"]
+    errors.extend(unknown_keys(m, MANIFEST_KEYS))
+    if m.get("schema") != 1:
+        errors.append("schema must be 1")
+    if not isinstance(m.get("name"), str) or not NAME_RE.match(m["name"]):
+        errors.append(f"name must match {NAME_RE.pattern}")
+    if not isinstance(m.get("version"), str) or not SEMVER_RE.match(m["version"]):
+        errors.append("version must be semver (e.g. 0.1.0)")
+    if not isinstance(m.get("summary"), str) or not m["summary"].strip():
+        errors.append("summary is required")
+    slots = m.get("slots")
+    if not isinstance(slots, list) or not slots:
+        errors.append("slots must be a non-empty list")
+        return errors
+    seen = {}
+    for i, s in enumerate(slots):
+        errors.extend(f"slots[{i}]: {e}" for e in validate_slot_entry(s))
+        if isinstance(s, dict) and isinstance(s.get("platforms"), list) and isinstance(s.get("slot"), str):
+            for plat in s["platforms"]:
+                if not isinstance(plat, str):
+                    continue
+                if (s["slot"], plat) in seen:
+                    errors.append(f"slots[{i}]: slot {s['slot']} platform {plat} is already declared by slots[{seen[(s['slot'], plat)]}]")
+                else:
+                    seen[(s["slot"], plat)] = i
+    return errors
+
+
+def str_list_within(v, allowed):
+    return isinstance(v, list) and v and all(isinstance(x, str) and x in allowed for x in v)
+
+
+def check_argv0(a0):
+    if a0.startswith(MODULE_ROOT_PREFIX):
+        rest = a0[len(MODULE_ROOT_PREFIX):]
+        if not rest or ".." in rest.split("/") or "{" in rest or "$" in rest:
+            return "entry.argv[0] under ${MODULE_ROOT}/ must be a plain path without '..' or placeholders"
+        return None
+    if not BARE_CMD_RE.match(a0):
+        return "entry.argv[0] must be a bare command name (no '/') or start with ${MODULE_ROOT}/"
+    return None
+
+
+def validate_slot_entry(s):
+    errors = []
+    if not isinstance(s, dict):
+        return ["must be an object"]
+    errors.extend(unknown_keys(s, SLOT_KEYS))
+    if s.get("slot") not in SLOTS:
+        errors.append(f"slot must be one of {list(SLOTS)}")
+    if not str_list_within(s.get("platforms"), PLATFORMS):
+        errors.append(f"platforms must be a non-empty list within {list(PLATFORMS)}")
+    if "os" in s and not str_list_within(s["os"], OSES):
+        errors.append(f"os must be a non-empty list within {list(OSES)}")
+    if "kinds" in s and not str_list_within(s["kinds"], KINDS):
+        errors.append(f"kinds must be a non-empty list within {list(KINDS)}")
+    if "roots" in s:
+        r = s["roots"]
+        if not (isinstance(r, list) and r and all(isinstance(x, str) and NAME_RE.match(x) for x in r)):
+            errors.append("roots must be a non-empty list of root ids")
+    reqs = s.get("requires", [])
+    if not isinstance(reqs, list):
+        errors.append("requires must be a list")
+    else:
+        for j, r in enumerate(reqs):
+            if not isinstance(r, dict) or not isinstance(r.get("bin"), str) or not r["bin"] or "/" in r["bin"]:
+                errors.append(f"requires[{j}].bin must be a plain executable name")
+                continue
+            errors.extend(unknown_keys(r, REQUIRE_KEYS, f"requires[{j}]: "))
+            sub = r.get("sdk_subdir")
+            if sub is not None and (not isinstance(sub, str) or not sub or os.path.isabs(sub) or ".." in Path(sub).parts):
+                errors.append(f"requires[{j}].sdk_subdir must be a relative path without '..'")
+            if "hint" in r and not isinstance(r["hint"], str):
+                errors.append(f"requires[{j}].hint must be a string")
+    entry = s.get("entry")
+    if not isinstance(entry, dict) or entry.get("type") != "cli":
+        errors.append("entry.type must be 'cli'")
+    else:
+        errors.extend(unknown_keys(entry, ENTRY_KEYS, "entry: "))
+        argv = entry.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+            errors.append("entry.argv must be a non-empty list of strings")
+        else:
+            problem = check_argv0(argv[0])
+            if problem:
+                errors.append(problem)
+            for a in argv:
+                for tok in PLACEHOLDER_RE.findall(a):
+                    if tok not in ALLOWED_PLACEHOLDERS:
+                        errors.append(f"entry.argv has unknown placeholder {tok}")
+    t = s.get("timeout_s", DEFAULT_TIMEOUT_S)
+    if isinstance(t, bool) or not isinstance(t, int) or t <= 0:
+        errors.append("timeout_s must be a positive integer")
+    if "auto" in s and not isinstance(s["auto"], bool):
+        errors.append("auto must be true or false")
+    if "cost" in s and s["cost"] not in COSTS:
+        errors.append(f"cost must be one of {list(COSTS)}")
+    return errors
+
+
+def with_defaults(m):
+    """Return a copy of a valid manifest with defaults filled in. `${MODULE_ROOT}` stays; it is resolved at run time."""
+    m = json.loads(json.dumps(m))
+    for s in m["slots"]:
+        s.setdefault("requires", [])
+        s.setdefault("timeout_s", DEFAULT_TIMEOUT_S)
+        s.setdefault("auto", False)
+        s.setdefault("cost", "medium")
+        s.setdefault("kinds", list(KINDS))
+    return m
+
+
+def substitute(argv, values):
+    """Single-pass placeholder substitution: replaced text is never scanned again."""
+    return [TOKEN_RE.sub(lambda mt: values[mt.group(0)], a) for a in argv]
+
+
+def validate_registry_entry(e):
+    if not isinstance(e, dict):
+        return ["must be an object"]
+    errors = []
+    if not isinstance(e.get("name"), str) or not NAME_RE.match(e["name"]):
+        errors.append("name must be a valid module name")
+    for k in ("version", "summary", "root"):
+        if not isinstance(e.get(k), str):
+            errors.append(f"{k} must be a string")
+    if not isinstance(e.get("manifest"), dict):
+        errors.append("manifest must be an object")
+    else:
+        errors.extend(validate_manifest(e["manifest"]))
+        if e["manifest"].get("name") != e.get("name"):
+            errors.append("manifest name differs from entry name")
+    return errors
+
+
+def load_modules(strict=True):
+    try:
+        data = read_json(data_home() / "modules.json")
+    except Missing:
+        return []
+    if not isinstance(data, list):
+        raise Fail("modules.json must be a list", 2)
+    for i, e in enumerate(data):
+        errors = validate_registry_entry(e) if strict else ([] if isinstance(e, dict) else ["must be an object"])
+        if errors:
+            label = e.get("name") if isinstance(e, dict) and isinstance(e.get("name"), str) else f"#{i}"
+            raise Fail(f"modules.json entry {label} is invalid: {'; '.join(errors[:3])}; "
+                       "run `module remove --name NAME` and `module add --path DIR` again", 2)
+    return data
+
+
+def current_os():
+    return {"win32": "windows"}.get(sys.platform, sys.platform)
+
+
+def find_requirement(req):
+    found = shutil.which(req["bin"])
+    if found:
+        return found
+    sub = req.get("sdk_subdir")
+    if not sub:
+        return None
+    bases = [os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT")]
+    if sys.platform == "darwin":
+        bases.append(str(Path("~/Library/Android/sdk").expanduser()))
+    for base in bases:
+        if base:
+            found = shutil.which(req["bin"], path=str(Path(base) / sub))
+            if found:
+                return found
+    return None
+
+
+def missing_requirements(entry):
+    missing = []
+    for r in entry.get("requires") or []:
+        if find_requirement(r) is None:
+            missing.append({"bin": r["bin"], "hint": r.get("hint")})
+    return missing
+
+
+def missing_reason(m):
+    return f"missing requirement: {m['bin']}" + (f" ({m['hint']})" if m.get("hint") else "")
+
+
+def stale_reason(m):
+    """Why the stored registration no longer matches the module on disk, or None."""
+    root = Path(m["root"])
+    if not root.is_dir():
+        return f"module root {root} is missing"
+    manifest_path = root / "han-module.json"
+    if not manifest_path.is_file():
+        return f"{manifest_path} is missing"
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        return f"{manifest_path} is unreadable: {e}"
+    errors = validate_manifest(raw)
+    if errors:
+        return f"{manifest_path} is invalid: {'; '.join(errors[:2])}"
+    if with_defaults(raw) != m["manifest"]:
+        return "han-module.json changed since `module add`"
+    return None
+
+
+def stale_blocker(reason):
+    return f"stale module: {reason}; re-run `module add --path <module root>`"
+
+
+def slot_summary(entry, stale=None):
+    missing = missing_requirements(entry)
+    os_ok = not entry.get("os") or current_os() in entry["os"]
+    notes = [missing_reason(m) for m in missing]
+    if stale:
+        notes.insert(0, stale_blocker(stale))
+    return {"slot": entry["slot"], "platforms": entry["platforms"], "auto": entry["auto"], "cost": entry["cost"],
+            "available": os_ok and not missing and not stale, "os_supported": os_ok, "missing": notes}
+
+
+def get_module(name, strict=True):
+    valid_name(name, "module name")
+    m = next((x for x in load_modules(strict) if x.get("name") == name), None)
+    if m is None:
+        raise Fail(f"unknown module {name!r}")
+    return m
+
+
+def cmd_module_add(args):
+    root = Path(args.path).expanduser().resolve()
+    manifest_path = root / "han-module.json"
+    if not manifest_path.is_file():
+        raise Fail(f"{manifest_path} not found")
+    raw = read_json_file(manifest_path)
+    errors = validate_manifest(raw)
+    if errors:
+        raise Fail("invalid module manifest: " + "; ".join(errors))
+    manifest = with_defaults(raw)
+    mods = load_modules(strict=False)
+    replaced = any(x.get("name") == manifest["name"] for x in mods)
+    entry = {"name": manifest["name"], "version": manifest["version"], "summary": manifest["summary"],
+             "root": str(root), "manifest": manifest, "added": today()}
+    write_json(data_home() / "modules.json", [x for x in mods if x.get("name") != manifest["name"]] + [entry])
+    out({"name": entry["name"], "version": entry["version"], "root": entry["root"], "replaced": replaced,
+         "slots": [slot_summary(s) for s in manifest["slots"]]})
+    return 0
+
+
+def cmd_module_list(args):
+    rows = []
+    for m in load_modules():
+        stale = stale_reason(m)
+        rows.append({"name": m["name"], "version": m["version"], "summary": m["summary"], "root": m["root"],
+                     "stale": stale is not None, "stale_reason": stale,
+                     "slots": [slot_summary(s, stale) for s in m["manifest"]["slots"]]})
+    out(rows)
+    return 0
+
+
+def cmd_module_remove(args):
+    get_module(args.name, strict=False)
+    write_json(data_home() / "modules.json", [x for x in load_modules(strict=False) if x.get("name") != args.name])
+    out({"ok": True, "removed": args.name})
+    return 0
+
+
+def cmd_module_check(args):
+    m = get_module(args.name)
+    manifest_path = Path(m["root"]) / "han-module.json"
+    errors, slots = [], []
+    stale = stale_reason(m)
+    if not manifest_path.is_file():
+        errors.append(f"{manifest_path} not found")
+    else:
+        raw = read_json_file(manifest_path)
+        errors = validate_manifest(raw)
+        if not errors:
+            slots = [slot_summary(s, stale) for s in with_defaults(raw)["slots"]]
+    if stale and not errors:
+        errors.append(stale_blocker(stale))
+    res = {"name": m["name"], "valid": not errors, "errors": errors, "stale": stale is not None, "stale_reason": stale,
+           "slots": slots}
+    ok = not errors
+    if args.report:
+        if args.slot not in SLOT_CONTRACTS:
+            raise Fail(f"slot {args.slot!r} has no contract; known: {', '.join(SLOT_CONTRACTS)}")
+        rerrors = validate_contract(SLOT_CONTRACTS[args.slot][1], read_json_file(args.report))
+        res["report"] = {"slot": args.slot, "contract": SLOT_CONTRACTS[args.slot][1], "ok": not rerrors, "errors": rerrors}
+        ok = ok and not rerrors
+    out(res)
+    return 0 if ok else 1
+
+
+# ---- modules: selection ----
+
+def project_platforms(p):
+    return [x for x in p.get("platforms", []) if x in PLATFORMS]
+
+
+def evaluate_selection(p, slot):
+    if slot not in SLOTS:
+        raise Fail(f"unknown slot {slot!r}; known: {', '.join(SLOTS)}")
+    plats = project_platforms(p)
+    prefs = (p.get("module_prefs") or {}).get(slot, [])
+    rows, cands = [], []
+    for m in load_modules():
+        stale = stale_reason(m)
+        for idx, s in enumerate(m["manifest"]["slots"]):
+            row = {"module": m["name"], "slot": s["slot"], "index": idx, "selected": False, "platforms": [],
+                   "available": None, "reasons": []}
+            rows.append(row)
+            if s["slot"] != slot:
+                row["reasons"].append("slot mismatch")
+                continue
+            structural = []
+            if slot not in SLOT_CONTRACTS:
+                structural.append("contract not supported yet")
+            common = [x for x in s["platforms"] if x in plats]
+            if not common:
+                structural.append("no common platform")
+            if p.get("kind") not in s["kinds"]:
+                structural.append("kind not allowed")
+            if s.get("roots") and p.get("root") not in s["roots"]:
+                structural.append("root not allowed")
+            if s.get("os") and current_os() not in s["os"]:
+                structural.append("os not supported")
+            blockers = ([stale_blocker(stale)] if stale else []) + [missing_reason(x) for x in missing_requirements(s)]
+            row["available"] = not blockers
+            row["reasons"].extend(structural + blockers)
+            if not structural:
+                cands.append({"row": row, "module": m["name"], "index": idx, "common": common,
+                              "available": not blockers, "blockers": blockers})
+    by_platform = {}
+    for plat in plats:
+        pool, seen = [], set()
+        for c in cands:
+            if plat in c["common"] and c["module"] not in seen:
+                seen.add(c["module"])
+                pool.append(c)
+        info = {"status": "none", "module": None, "entry": None, "candidates": [c["module"] for c in pool], "unavailable": []}
+        by_platform[plat] = info
+        if not pool:
+            continue
+        avail = [c for c in pool if c["available"]]
+        pref = next((c for n in prefs for c in pool if c["module"] == n), None)
+        chosen = None
+        if pref is not None:
+            if pref["available"]:
+                chosen = pref
+            else:
+                info["status"] = "unavailable"
+                info["unavailable"] = [{"module": pref["module"], "reasons": pref["blockers"]}]
+        elif not avail:
+            info["status"] = "unavailable"
+            info["unavailable"] = [{"module": c["module"], "reasons": c["blockers"]} for c in pool]
+        elif len(avail) == 1:
+            chosen = avail[0]
+        else:
+            info["status"] = "ambiguous"
+        if chosen is not None:
+            info.update(status="selected", module=chosen["module"], entry=chosen["index"])
+        for c in avail:
+            if chosen is not None and c is chosen:
+                c["row"]["selected"] = True
+                c["row"]["platforms"].append(plat)
+            elif chosen is not None:
+                c["row"]["reasons"].append(f"not preferred for {plat} (module_prefs: {info['module']})")
+            elif info["status"] == "ambiguous":
+                others = [n for n in info["candidates"] if n != c["module"]]
+                c["row"]["reasons"].append(f"ambiguous for {plat}: also {', '.join(others)}")
+    return {"project": p["name"], "slot": slot, "project_platforms": plats, "entries": rows, "by_platform": by_platform}
+
+
+def cmd_module_select(args):
+    out(evaluate_selection(find_project(args.project), args.slot))
+    return 0
+
+
+def cmd_module_prefer(args):
+    p = find_project(args.project)
+    if args.slot not in SLOTS:
+        raise Fail(f"unknown slot {args.slot!r}; known: {', '.join(SLOTS)}")
+    m = get_module(args.name)
+    if not any(s["slot"] == args.slot for s in m["manifest"]["slots"]):
+        raise Fail(f"module {args.name!r} does not fill slot {args.slot!r}")
+    prefs = dict(p.get("module_prefs") or {})
+    prefs[args.slot] = [args.name] + [n for n in prefs.get(args.slot, []) if n != args.name]
+    set_project_fields(p["name"], module_prefs=prefs)
+    out({"project": p["name"], "slot": args.slot, "module_prefs": prefs[args.slot]})
+    return 0
+
+
+# ---- modules: run ----
+
+RUN_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]*$")
+RUN_STAMP_RE = re.compile(r"^\d{8}-\d{6}")
+STATUS_EXIT = {"pass": 0, "ok": 0, "skipped": 0, "fail": 1, "blocked": 3}
+KILL_GRACE_S = 5
+
+
+def refusal(message, code=1, **extra):
+    e = Fail(message, code)
+    e.extra = extra
+    return e
+
+
+def parse_artifact(raw):
+    kind, sep, rest = raw.partition(":")
+    if not sep or kind not in ARTIFACT_TYPES or not rest:
+        raise Fail(f"--artifact must be TYPE:PATH[:APP_ID] with TYPE in {', '.join(ARTIFACT_TYPES)}")
+    app_id = None
+    if kind != "url":
+        head, sep, tail = rest.rpartition(":")
+        if sep and head and "/" not in tail and "\\" not in tail:
+            rest, app_id = head, tail or None
+        path = Path(rest).expanduser()
+        if not path.is_absolute():
+            path = Path.cwd() / path
+        rest = os.path.normpath(path)
+        if not os.path.exists(rest):
+            raise Fail(f"artifact {rest} does not exist")
+    return {"type": kind, "path": rest, "app_id": app_id}
+
+
+def compile_artifacts_in(report_file):
+    try:
+        rep = json.loads(report_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        rep = None
+    arts = rep.get("artifacts") if isinstance(rep, dict) else None
+    if not isinstance(rep, dict) or rep.get("status") != "ok" or not arts:
+        status = rep.get("status") if isinstance(rep, dict) else None
+        raise Fail(f"compile report {report_file} has no artifacts (status {status!r})")
+    return arts
+
+
+def find_compile_artifacts(runs_dir, platform, run_id=None):
+    """Artifacts of the compile report for `platform`: only in `run_id` when given, else in the newest
+    timestamp-named run folder that has one. Returns (run folder name, artifacts)."""
+    rel = Path(f"build.compile-{platform}") / "output.json"
+    if run_id:
+        f = runs_dir / run_id / rel
+        if not f.is_file():
+            raise Fail(f"no compile report for {platform} in run {run_id}; pass --artifact TYPE:PATH[:APP_ID]")
+        return run_id, compile_artifacts_in(f)
+    folders = [d for d in runs_dir.iterdir() if d.is_dir() and RUN_STAMP_RE.match(d.name)] if runs_dir.is_dir() else []
+    for d in sorted(folders, key=lambda x: x.name, reverse=True):
+        if (d / rel).is_file():
+            return d.name, compile_artifacts_in(d / rel)
+    raise Fail(f"no compile report for {platform} found; pass --artifact TYPE:PATH[:APP_ID]")
+
+
+def stop_group(proc):
+    """SIGTERM the child's process group, wait up to KILL_GRACE_S for it to empty, then SIGKILL."""
+    if os.name != "posix":
+        proc.terminate()
+        try:
+            proc.wait(timeout=KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    deadline = time.monotonic() + KILL_GRACE_S
+    while time.monotonic() < deadline:
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            break
+        time.sleep(0.05)
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait()
+
+
+def run_process(argv, cwd, timeout, log_path):
+    holder = []
+
+    def on_signal(signum, _frame):
+        if holder:
+            stop_group(holder[0])
+        raise SystemExit(128 + signum)
+
+    previous = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError):  # not the main thread
+            previous[sig] = signal.signal(sig, on_signal)
+    try:
+        with open(log_path, "wb") as log:
+            try:
+                proc = subprocess.Popen(argv, cwd=cwd, stdout=log, stderr=subprocess.STDOUT,
+                                        start_new_session=(os.name == "posix"))
+            except OSError as e:
+                return None, f"cannot start module: {e}"
+            holder.append(proc)
+            try:
+                return proc.wait(timeout=timeout), None
+            except subprocess.TimeoutExpired:
+                stop_group(proc)
+                return None, "timeout"
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def cmd_module_run(args):
+    try:
+        return module_run(args)
+    except Fail as e:
+        out({"status": "refused", "reason": str(e), "project": args.project, "slot": args.slot, "platform": args.platform,
+             **getattr(e, "extra", {})})
+        raise
+
+
+def module_run(args):
+    p = find_project(args.project)
+    if args.platform not in PLATFORMS:
+        raise Fail(f"unknown platform {args.platform!r}; known: {', '.join(PLATFORMS)}")
+    if args.slot not in SLOT_CONTRACTS:
+        raise Fail(f"slot {args.slot!r} has no contract yet; runnable: {', '.join(SLOT_CONTRACTS)}")
+    sel = evaluate_selection(p, args.slot)["by_platform"].get(args.platform, {"status": "none", "candidates": [], "unavailable": []})
+    cands = sel["candidates"]
+    if sel["status"] == "none":
+        raise refusal(f"no module selected for {args.slot} on {args.platform}", candidates=cands)
+    if sel["status"] == "ambiguous":
+        raise refusal(f"ambiguous for {args.slot} on {args.platform}: {', '.join(cands)}; run `module prefer`", candidates=cands)
+    if sel["status"] == "unavailable":
+        detail = "; ".join(f"{u['module']}: {', '.join(u['reasons'])}" for u in sel["unavailable"])
+        raise refusal(f"module unavailable for {args.slot} on {args.platform}: {detail}", 3,
+                      candidates=cands, unavailable=sel["unavailable"])
+    mod = get_module(sel["module"])
+    stale = stale_reason(mod)
+    if stale:
+        raise refusal(f"module {mod['name']} is {stale_blocker(stale)}", 3, candidates=cands)
+    entry = mod["manifest"]["slots"][sel["entry"]]
+    in_name, out_name = SLOT_CONTRACTS[args.slot]
+
+    project = str(Path(p["path"]))
+    runs_dir = Path(project) / "han" / "runs"
+    artifacts = [parse_artifact(a) for a in args.artifact or []]
+    run_id = args.run
+    if run_id and not RUN_ID_RE.match(run_id):
+        raise Fail(f"invalid run id {run_id!r}")
+    if args.slot == "build.verify" and not artifacts:
+        found_id, artifacts = find_compile_artifacts(runs_dir, args.platform, run_id)
+        run_id = found_id
+    run_id = run_id or datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir = runs_dir / run_id / f"{args.slot}-{args.platform}"
+    shutil.rmtree(out_dir, ignore_errors=True)
+    out_dir.mkdir(parents=True)
+    input_path, output_path = out_dir / "input.json", out_dir / "output.json"
+    if args.slot == "build.compile":
+        data = {"contract": in_name, "project": project, "platform": args.platform, "out_dir": str(out_dir), "variant": None}
+    else:
+        data = {"contract": in_name, "project": project, "platform": args.platform, "out_dir": str(out_dir),
+                "artifacts": artifacts,
+                "launch": {"activity": args.launch_activity, "deeplink": args.launch_deeplink}, "settle_s": 5}
+    write_json(input_path, data)
+
+    argv = substitute(entry["entry"]["argv"], {"${MODULE_ROOT}": mod["root"], "{input}": str(input_path),
+                                               "{output}": str(output_path)})
+    code, problem = run_process(argv, project, entry["timeout_s"], out_dir / "runner.log")
+    report, reason = None, None
+    if problem == "timeout":
+        status, summary, reason = "blocked", f"module timed out after {entry['timeout_s']} s", "timeout"
+    elif problem:
+        status, summary, reason = "blocked", problem, problem
+    else:
+        errors = []
+        try:
+            report = json.loads(output_path.read_text(encoding="utf-8"))
+            errors = validate_contract(out_name, report, out_dir=str(out_dir))
+            if isinstance(report, dict) and report.get("platform") != args.platform:
+                errors.append(f"platform must be {args.platform!r}")
+        except OSError:
+            errors = ["output.json was not written"]
+        except json.JSONDecodeError as e:
+            errors = [f"output.json is not valid JSON: {e}"]
+        if errors:
+            status, summary, reason = "fail", "invalid report: " + "; ".join(errors[:3]), "invalid report"
+        else:
+            status, summary = report["status"], report["summary"]
+    result = {"module": mod["name"], "slot": args.slot, "platform": args.platform, "status": status, "summary": summary,
+              "report": str(output_path) if output_path.is_file() and reason not in ("timeout",) else None,
+              "exit_code": code, "run": run_id, "run_dir": str(out_dir)}
+    if reason:
+        result["reason"] = reason
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.datetime.now().isoformat(timespec="seconds")
+    with open(runs_dir / "index.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps({"time": stamp, **result}, ensure_ascii=False) + "\n")
+    out(result)
+    return STATUS_EXIT.get(status, 1)
+
+
+MODULE_ACTIONS = {"add": cmd_module_add, "list": cmd_module_list, "remove": cmd_module_remove, "check": cmd_module_check,
+                  "select": cmd_module_select, "prefer": cmd_module_prefer, "run": cmd_module_run}
+
+
+def cmd_module(args):
+    return MODULE_ACTIONS[args.action](args)
+
+
 # ---- context / policy ----
 
 def clip(s, n=400):
@@ -756,6 +1678,31 @@ def build_parser():
     cx.add_argument("--cwd")
     cx.set_defaults(fn=cmd_context)
 
+    pf = sub.add_parser("platforms")
+    pf.add_argument("--project", required=True)
+    pf.add_argument("--set")
+    pf.set_defaults(fn=cmd_platforms)
+
+    md = sub.add_parser("module")
+    md.add_argument("action", choices=list(MODULE_ACTIONS))
+    md.add_argument("--path")
+    md.add_argument("--name")
+    md.add_argument("--project")
+    md.add_argument("--slot")
+    md.add_argument("--platform")
+    md.add_argument("--report")
+    md.add_argument("--run")
+    md.add_argument("--artifact", action="append")
+    md.add_argument("--launch-activity")
+    md.add_argument("--launch-deeplink")
+    md.set_defaults(fn=cmd_module)
+
+    ct = sub.add_parser("contract")
+    ct.add_argument("action", choices=["validate"])
+    ct.add_argument("--contract", required=True)
+    ct.add_argument("--file", required=True)
+    ct.set_defaults(fn=cmd_contract)
+
     po = sub.add_parser("policy")
     po.add_argument("--project", required=True)
     po.set_defaults(fn=cmd_policy)
@@ -773,6 +1720,16 @@ def validate_args(args):
             raise Fail("--file is required", 2)
         if args.action == "remove" and not args.name:
             raise Fail("--name is required", 2)
+    if args.cmd == "module":
+        need = {"add": ["path"], "remove": ["name"], "check": ["name"], "select": ["project", "slot"],
+                "prefer": ["project", "slot", "name"], "run": ["project", "slot", "platform"], "list": []}[args.action]
+        missing = [f"--{k}" for k in need if not getattr(args, k)]
+        if missing:
+            raise Fail(f"{', '.join(missing)} required for module {args.action}", 2)
+        if args.report and not args.slot:
+            raise Fail("--report needs --slot", 2)
+        if args.launch_activity and args.launch_deeplink:
+            raise Fail("--launch-activity and --launch-deeplink are mutually exclusive", 2)
 
 
 def main(argv=None):

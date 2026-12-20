@@ -1,6 +1,6 @@
 {
   "name": "han",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A steady workspace for building AI tools and plugins: idea to brief, spec, plan, tasks, build and review, with personal/work separation and generic plugin slots.",
   "author": {
     "name": "gokhandiker"

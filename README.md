@@ -41,6 +41,7 @@ idea ──► brief ──gate 1──► spec + plan + tasks ──gate 2─�
 | `/han:status` | All projects, phases and next steps |
 | `/han:config` | Language, roots, policies |
 | `/han:plugins [list\|add\|remove]` | Register other plugins Han may propose |
+| `/han:modules [list\|add\|remove\|check]` | Register modules that fill build slots |
 
 ## Documents and conventions
 
@@ -79,11 +80,32 @@ Han reads the plugin's description, drafts an entry (command, stages, when to us
 
 Han proposes a plugin only when its stage matches the project's phase and its kinds include the project kind, states the command and cost in one line, and runs it only after you agree. The session start hook adds registered plugins to context.
 
+## Modules
+
+Platform-specific steps (compiling for a platform, verifying the result on a device or emulator) are not part of Han's core. They live in **modules**: ordinary Claude Code plugins that ship a `han-module.json` manifest and fill a **slot** of the flow. Today there are two slots with a contract: `build.compile` and `build.verify`; others are reserved. Han knows no module by default and talks to modules only through JSON files.
+
+Register one from a local plugin folder:
+
+```
+/han:modules add <plugin path>
+```
+
+Han validates the manifest and shows what the module needs on this machine (a missing tool makes it *unavailable*, with a hint, not invalid). `/han:modules list` shows every module's slots and availability; `check` and `remove` work by name. Han keeps the manifest it saw at registration, so re-run `/han:modules add <plugin path>` after updating a module (a changed or missing module shows as stale and is refused until then).
+
+**How selection works.** Han detects each project's platforms from its files (`android`, `ios`, `web`, `cli`, `library`; `desktop` is never detected and can only be set by hand with `platforms --set`). For a slot, a module is selected when it fills that slot, supports one of the project's platforms, allows the project's kind and OS, and has everything it needs installed. If two modules cover the same platform, Han asks once and remembers the answer per project. Modules marked `auto` run without asking; others ask first.
+
+**When a module runs.** Once per build round: in the wave that finishes the last open task, after the tests pass and before the reviewer, `/han:build` runs `build.compile` and then `build.verify` for each project platform, one platform after another (set `parallel_devices` to `true` in settings to run them in parallel). Each run writes its input, output and logs to `han/runs/<time>/<slot>-<platform>/` in the project (git-ignored).
+
+**`fail` versus `blocked`.** `fail` means the project itself failed (the build broke, the app crashed): the report goes back to the builders as the build's one fix round. `blocked` means the environment could not do the check (no device, tool timed out): Han shows the reason and never counts it as a pass; you choose between fixing the environment and rerunning, or recording the skip in `decisions.md`.
+
+Module authors: see [docs/modules.md](docs/modules.md) for the manifest and the report formats, and validate sample reports with `han.py contract validate`.
+
 ## Settings and policies
 
 `~/.han/config.json`:
 
 - `language`: `en` or `tr`.
+- `parallel_devices`: `false` by default; `true` runs module steps for several platforms in parallel.
 - `roots`: folders where projects are created, each with a kind (`personal` or `work`).
 - `policies.<kind>`: `public_remote_allowed`, `ai_attribution`, `git_email`.
 
@@ -93,7 +115,7 @@ Defaults: personal projects may use a public remote, work projects may not. Neit
 
 ```
 ~/.han/                 (override with HAN_HOME)
-  config.json  plugins.json  projects.json
+  config.json  plugins.json  modules.json  projects.json
 
 <root>/<project>/
   CLAUDE.md  README.md

@@ -1,5 +1,6 @@
 {
   "language": "en",
+  "parallel_devices": false,
   "roots": [
     {
       "id": "personal",

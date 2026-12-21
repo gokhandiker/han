@@ -1760,6 +1760,168 @@ class ManifestValidation(ModuleBase):
         self.ok("module", "add", "--path", str(d))
 
 
+class MarketplacePlugins(ModuleBase):
+    def setUp(self):
+        super().setUp()
+        self.claude = self.tmp / "claude"
+        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.claude)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.ok("init")
+
+    def install(self, pid, version="0.1.0", name="fake-verify", scope="user", manifest=True, mversion=None, **top):
+        """Create <cache>/<version> for the plugin and record it in installed_plugins.json."""
+        if mversion:
+            top["version"] = mversion
+        d = self.make_module(name, **top)
+        target = self.claude / "plugins" / "cache" / pid.replace("@", "/") / version
+        if target.exists():
+            shutil.rmtree(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(d, target)
+        if not manifest:
+            (target / "han-module.json").unlink()
+        f = self.claude / "plugins" / "installed_plugins.json"
+        data = json.loads(f.read_text()) if f.exists() else {"version": 2, "plugins": {}}
+        data["plugins"][pid] = [{"scope": scope, "installPath": str(target), "version": version}]
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps(data))
+        return target
+
+    def uninstall(self, pid):
+        f = self.claude / "plugins" / "installed_plugins.json"
+        data = json.loads(f.read_text())
+        del data["plugins"][pid]
+        f.write_text(json.dumps(data))
+
+    def registry(self):
+        return json.loads((self.home / "modules.json").read_text())
+
+    def test_add_by_plugin_id(self):
+        target = self.install("fake-verify@mk")
+        r = self.ok("module", "add", "--plugin", "fake-verify@mk")
+        self.assertEqual(r["plugin"], "fake-verify@mk")
+        e = self.registry()[0]
+        self.assertEqual((e["plugin"], e["root"]), ("fake-verify@mk", str(target.resolve())))
+
+    def test_add_prefers_user_scope(self):
+        target = self.install("fake-verify@mk")
+        f = self.claude / "plugins" / "installed_plugins.json"
+        data = json.loads(f.read_text())
+        data["plugins"]["fake-verify@mk"].insert(0, {"scope": "project", "installPath": str(self.tmp / "elsewhere")})
+        f.write_text(json.dumps(data))
+        self.ok("module", "add", "--plugin", "fake-verify@mk")
+        self.assertEqual(self.registry()[0]["root"], str(target.resolve()))
+
+    def test_add_refusals(self):
+        code, _, err = self.run_han("module", "add", "--plugin", "nope@mk")
+        self.assertEqual(code, 2)
+        self.assertIn("claude plugin install nope@mk", err)
+        self.install("plain@mk", name="plain", manifest=False)
+        code, _, err = self.run_han("module", "add", "--plugin", "plain@mk")
+        self.assertEqual(code, 2)
+        self.assertIn("not found", err)
+        self.assertEqual(self.run_han("module", "add", "--plugin", "bad id")[0], 2)
+        self.assertEqual(self.run_han("module", "add", "--plugin", "a@b", "--path", str(self.tmp))[0], 2)
+        self.assertEqual(self.run_han("module", "add")[0], 2)
+        self.assertEqual(self.registry(), [])
+
+    def test_refresh_after_version_change(self):
+        old = self.install("fake-verify@mk", version="0.1.0")
+        self.ok("module", "add", "--plugin", "fake-verify@mk")
+        new = self.install("fake-verify@mk", version="0.2.0", mversion="0.2.0")
+        lst = self.ok("module", "list")
+        self.assertFalse(lst[0]["stale"], lst[0]["stale_reason"])
+        self.assertEqual((lst[0]["version"], lst[0]["root"]), ("0.2.0", str(new.resolve())))
+        e = self.registry()[0]
+        self.assertEqual((e["root"], e["version"], e["refreshed"]), (str(new.resolve()), "0.2.0", "2026-01-02"))
+        self.assertEqual(e["manifest"]["version"], "0.2.0")
+        self.assertNotIn("_plugin_stale", e)
+        self.assertNotEqual(str(old.resolve()), e["root"])
+
+    def test_stale_after_uninstall_and_invalid_update(self):
+        self.install("fake-verify@mk")
+        self.ok("module", "add", "--plugin", "fake-verify@mk")
+        self.uninstall("fake-verify@mk")
+        row = self.ok("module", "list")[0]
+        self.assertTrue(row["stale"])
+        self.assertIn("fake-verify@mk", row["stale_reason"])
+        self.assertIn("claude plugin install fake-verify@mk", row["stale_reason"])
+        self.assertNotIn("_plugin_stale", self.registry()[0])
+        new = self.install("fake-verify@mk", version="0.3.0")
+        (new / "han-module.json").write_text("{nope")
+        row = self.ok("module", "list")[0]
+        self.assertTrue(row["stale"])
+        self.assertEqual(self.registry()[0]["version"], "0.1.0")
+        self.install("fake-verify@mk", version="0.4.0")
+        self.assertFalse(self.ok("module", "list")[0]["stale"])
+
+    def test_path_entries_keep_old_behaviour(self):
+        d = self.add_module()
+        self.assertNotIn("plugin", self.registry()[0])
+        self.assertFalse(self.ok("module", "list")[0]["stale"])
+        m = json.loads((d / "han-module.json").read_text())
+        m["version"] = "0.9.0"
+        (d / "han-module.json").write_text(json.dumps(m))
+        row = self.ok("module", "list")[0]
+        self.assertTrue(row["stale"])
+        self.assertIn("module add --path", row["slots"][0]["missing"][0])
+        self.assertEqual(self.registry()[0]["version"], "0.1.0")
+
+    def test_discover_flags_a_folder_registration_of_the_same_module(self):
+        self.add_module()
+        self.install("fake-verify@mk")
+        row = self.ok("module", "discover")["installed"][0]
+        self.assertFalse(row["registered"])
+        self.assertTrue(row["registered_by_path"])
+        self.ok("module", "add", "--plugin", "fake-verify@mk")
+        row = self.ok("module", "discover")["installed"][0]
+        self.assertTrue(row["registered"])
+        self.assertNotIn("registered_by_path", row)
+
+    def market(self, name, plugins):
+        d = self.claude / "plugins" / "marketplaces" / name / ".claude-plugin"
+        d.mkdir(parents=True)
+        (d / "marketplace.json").write_text(json.dumps({"name": name, "plugins": plugins}))
+
+    def test_discover(self):
+        self.install("fake-verify@mk")
+        self.install("other-mod@mk", name="other-mod")
+        self.install("plain@mk", name="plain", manifest=False)
+        self.ok("module", "add", "--plugin", "fake-verify@mk")
+        self.market("mk", [
+            {"name": "fake-verify", "category": "han-module", "description": "installed already"},
+            {"name": "cat-mod", "category": "han-module", "description": "by category"},
+            {"name": "kw-mod", "category": "tools", "keywords": ["x", "han-module"], "description": "by keyword"},
+            {"name": "unrelated", "category": "tools", "keywords": ["x"]},
+        ])
+        r = self.ok("module", "discover")
+        self.assertEqual({i["id"]: i["registered"] for i in r["installed"]},
+                         {"fake-verify@mk": True, "other-mod@mk": False})
+        other = next(i for i in r["installed"] if i["id"] == "other-mod@mk")
+        self.assertEqual((other["version"], other["add"]), ("0.1.0", "/han:modules add --plugin other-mod@mk"))
+        self.assertEqual({a["id"] for a in r["available"]}, {"cat-mod@mk", "kw-mod@mk"})
+        a = next(a for a in r["available"] if a["id"] == "kw-mod@mk")
+        self.assertEqual((a["description"], a["install"]), ("by keyword", "claude plugin install kw-mod@mk --scope user"))
+
+    def test_discover_with_nothing_or_odd_shapes(self):
+        self.assertEqual(self.ok("module", "discover"), {"installed": [], "available": []})
+        plug = self.claude / "plugins"
+        plug.mkdir(parents=True)
+        for body in ("{nope", "[]", '{"plugins": []}', '{"plugins": {"a@b": "x", "c@d": [1, {"installPath": 5}], "e@f": [{}]}}'):
+            (plug / "installed_plugins.json").write_text(body)
+            self.assertEqual(self.ok("module", "discover"), {"installed": [], "available": []})
+        for name, body in (("m1", "{nope"), ("m2", "[]"), ("m3", '{"plugins": "x"}'),
+                           ("m4", '{"plugins": [1, null, {"name": 3}, {"name": "ok", "keywords": "han-module"}, '
+                                  '{"name": "fine", "category": "han-module", "description": 7}]}')):
+            self.market(name, [])
+            (plug / "marketplaces" / name / ".claude-plugin" / "marketplace.json").write_text(body)
+        (plug / "marketplaces" / "m5").mkdir()
+        r = self.ok("module", "discover")
+        self.assertEqual(r["available"], [{"id": "fine@m4", "description": "",
+                                           "install": "claude plugin install fine@m4 --scope user"}])
+
+
 class Registry(ModuleBase):
     def test_add_list_remove(self):
         self.ok("init")

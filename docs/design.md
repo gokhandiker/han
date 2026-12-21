@@ -116,7 +116,7 @@ Two kinds of module fill slots and talk to the core only through JSON files:
 - **Method modules** (slot `define`): own the define phase of a project. Built-ins are registered automatically from `modules/*/han-module.json` and can be disabled but not removed. Contract: [define.md](define.md).
 - **Build modules** (`build.compile`, `build.verify`): platform-specific steps, registered by the user. Contract: [modules.md](modules.md).
 
-Han names no third-party module; the user registers them (`modules.json`, `/han:modules`).
+Han names no third-party module; the user registers them (`modules.json`, `/han:modules`), by path or by the id of a plugin installed through a Claude Code marketplace (`--plugin name@marketplace`; such entries follow plugin updates, and `module discover` lists installed and marketplace-offered module plugins; see [modules.md](modules.md)). The Claude config dir is `CLAUDE_CONFIG_DIR`, else `~/.claude`; Han only reads it.
 
 ## Lifecycle and gates
 
@@ -142,7 +142,7 @@ JSON on stdout for every command except `context`; errors to stderr. Exit 1 on v
 | `define update --name N --file actions.json` | Apply `task_done`, `task_reopen`, `decision` and `note` actions through the module. |
 | `plugin add --file PATH` / `plugin remove --name NAME` / `plugin list` | Advisory plugins. |
 | `platforms --project N [--set p1,p2]` | Detect (or set) the project's platforms. |
-| `module add\|list\|remove\|check\|select\|prefer\|run\|disable\|enable …` | Module registry, selection and runs; see [modules.md](modules.md) and [define.md](define.md). |
+| `module add\|discover\|list\|remove\|check\|select\|prefer\|run\|disable\|enable …` | Module registry, selection and runs; see [modules.md](modules.md) and [define.md](define.md). |
 | `contract validate --contract NAME/v1 --file FILE` | Validate a contract file (build slots and define contracts). |
 | `context [--cwd PATH]` | For the SessionStart hook: plain text ≤ 2,000 characters, one line for the project (name, kind, method, lane, phase, stage, status line, next text) and the registered plugins filtered to its kind. Never runs a module, never fails the session. |
 | `policy --project N` | The effective policy for the project's kind. |

@@ -1496,6 +1496,8 @@ def validate_registry_entry(e):
     for k in ("version", "summary", "root"):
         if not isinstance(e.get(k), str):
             errors.append(f"{k} must be a string")
+    if "plugin" in e and (not isinstance(e["plugin"], str) or not PLUGIN_ID_RE.match(e["plugin"])):
+        errors.append("plugin must be <name>@<marketplace>")
     if not isinstance(e.get("manifest"), dict):
         errors.append("manifest must be an object")
     else:
@@ -1541,6 +1543,89 @@ def builtin_modules():
     return rows
 
 
+PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*@[a-z0-9][a-z0-9._-]*$")
+MODULE_CATEGORY = "han-module"
+
+
+def claude_dir():
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude").expanduser()
+
+
+def read_json_loose(path):
+    """Parsed JSON or None for a missing, unreadable or invalid file."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def installed_plugin_entries():
+    """{plugin id: preferred install record} from installed_plugins.json; odd shapes are skipped."""
+    data = read_json_loose(claude_dir() / "plugins" / "installed_plugins.json")
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    found = {}
+    if not isinstance(plugins, dict):
+        return found
+    for pid, recs in plugins.items():
+        if not isinstance(pid, str) or not isinstance(recs, list):
+            continue
+        recs = [r for r in recs if isinstance(r, dict) and isinstance(r.get("installPath"), str) and r["installPath"]]
+        if not recs:
+            continue
+        found[pid] = next((r for r in recs if r.get("scope") == "user"), recs[0])
+    return found
+
+
+def resolve_plugin(plugin_id):
+    """(install path, version or None) of an installed plugin, or (None, reason)."""
+    rec = installed_plugin_entries().get(plugin_id)
+    if rec is None:
+        return None, f"plugin {plugin_id} is not installed (run `claude plugin install {plugin_id}`)"
+    version = rec.get("version") if isinstance(rec.get("version"), str) else None
+    return Path(rec["installPath"]).expanduser(), version
+
+
+def read_plugin_module(root):
+    """(raw manifest, None) for a valid han-module.json at root, else (None, reason)."""
+    manifest_path = Path(root) / "han-module.json"
+    if not manifest_path.is_file():
+        return None, f"{manifest_path} not found"
+    raw = read_json_loose(manifest_path)
+    if raw is None:
+        return None, f"{manifest_path} is unreadable or not valid JSON"
+    errors = validate_manifest(raw)
+    if errors:
+        return None, f"invalid module manifest: {'; '.join(errors[:3])}"
+    problems = guide_problems(raw, Path(root))
+    if problems:
+        return None, f"invalid module: {'; '.join(problems[:3])}"
+    return raw, None
+
+
+def plugin_stale_reason(pid, why):
+    return f"plugin {pid}: {why}; run `claude plugin install {pid}` and `/han:modules add {pid}`"
+
+
+def refresh_plugin_entry(e):
+    """(entry, stale reason or None, changed): follows the installed plugin's current install path."""
+    pid = e["plugin"]
+    root, version = resolve_plugin(pid)
+    if root is None:
+        return e, plugin_stale_reason(pid, version), False
+    raw, err = read_plugin_module(root)
+    if err:
+        return e, plugin_stale_reason(pid, err), False
+    manifest = with_defaults(raw)
+    if manifest["name"] != e.get("name"):
+        return e, plugin_stale_reason(pid, f"module name is now {manifest['name']!r}, registered as {e.get('name')!r}"), False
+    new_root = str(root.resolve())
+    if new_root == e.get("root") and manifest == e.get("manifest"):
+        return e, None, False
+    fresh = dict(e, root=new_root, version=manifest["version"], summary=manifest["summary"],
+                 manifest=manifest, refreshed=today())
+    return fresh, None, True
+
+
 def load_modules(strict=True):
     """User-registered modules (modules.json) plus, when strict, the built-ins."""
     try:
@@ -1557,6 +1642,16 @@ def load_modules(strict=True):
                        "run `module remove --name NAME` and `module add --path DIR` again", 2)
     if not strict:
         return data
+    refreshed, changed = [], False
+    for e in data:
+        if e.get("plugin"):
+            fresh, stale, did = refresh_plugin_entry(e)
+            changed = changed or did
+            e = dict(fresh, _plugin_stale=stale) if stale else fresh
+        refreshed.append(e)
+    if changed:
+        write_json(data_home() / "modules.json", [{k: v for k, v in e.items() if k != "_plugin_stale"} for e in refreshed])
+    data = refreshed
     builtins = builtin_modules()
     clash = next((e["name"] for e in data if any(b["name"] == e.get("name") for b in builtins)), None)
     if clash:
@@ -1603,6 +1698,8 @@ def stale_reason(m):
     """Why the stored registration no longer matches the module on disk, or None."""
     if m.get("builtin"):
         return None
+    if m.get("_plugin_stale"):
+        return m["_plugin_stale"]
     root = Path(m["root"])
     if not root.is_dir():
         return f"module root {root} is missing"
@@ -1622,6 +1719,8 @@ def stale_reason(m):
 
 
 def stale_blocker(reason):
+    if reason.startswith("plugin "):
+        return f"stale module: {reason}"
     return f"stale module: {reason}; re-run `module add --path <module root>`"
 
 
@@ -1647,17 +1746,29 @@ def get_module(name, strict=True):
 
 
 def cmd_module_add(args):
-    root = Path(args.path).expanduser().resolve()
-    manifest_path = root / "han-module.json"
-    if not manifest_path.is_file():
-        raise Fail(f"{manifest_path} not found")
-    raw = read_json_file(manifest_path)
-    errors = validate_manifest(raw)
-    if errors:
-        raise Fail("invalid module manifest: " + "; ".join(errors))
-    problems = guide_problems(raw, root)
-    if problems:
-        raise Fail("invalid module: " + "; ".join(problems))
+    plugin = args.plugin
+    if plugin:
+        if not PLUGIN_ID_RE.match(plugin):
+            raise Fail(f"invalid plugin id {plugin!r}: must be <name>@<marketplace>", 2)
+        root, version = resolve_plugin(plugin)
+        if root is None:
+            raise Fail(version, 2)
+        raw, err = read_plugin_module(root)
+        if err:
+            raise Fail(f"{err}; plugin {plugin} is not a Han module (or `claude plugin install {plugin}` again)", 2)
+        root = root.resolve()
+    else:
+        root = Path(args.path).expanduser().resolve()
+        manifest_path = root / "han-module.json"
+        if not manifest_path.is_file():
+            raise Fail(f"{manifest_path} not found")
+        raw = read_json_file(manifest_path)
+        errors = validate_manifest(raw)
+        if errors:
+            raise Fail("invalid module manifest: " + "; ".join(errors))
+        problems = guide_problems(raw, root)
+        if problems:
+            raise Fail("invalid module: " + "; ".join(problems))
     manifest = with_defaults(raw)
     if any(b["name"] == manifest["name"] for b in builtin_modules()):
         raise Fail(f"{manifest['name']!r} is the name of a built-in module; pick another name")
@@ -1665,9 +1776,59 @@ def cmd_module_add(args):
     replaced = any(x.get("name") == manifest["name"] for x in mods)
     entry = {"name": manifest["name"], "version": manifest["version"], "summary": manifest["summary"],
              "root": str(root), "manifest": manifest, "added": today()}
+    if plugin:
+        entry["plugin"] = plugin
     write_json(data_home() / "modules.json", [x for x in mods if x.get("name") != manifest["name"]] + [entry])
     out({"name": entry["name"], "version": entry["version"], "root": entry["root"], "replaced": replaced,
-         "slots": [slot_summary(s) for s in manifest["slots"]]})
+         **({"plugin": plugin} if plugin else {}), "slots": [slot_summary(s) for s in manifest["slots"]]})
+    return 0
+
+
+def cmd_module_discover(args):
+    installed_all = installed_plugin_entries()
+    entries = [e for e in load_modules(strict=False) if isinstance(e, dict)]
+    registered = {e["plugin"] for e in entries if isinstance(e.get("plugin"), str)}
+    by_path = {e.get("name") for e in entries if not e.get("plugin") and not e.get("builtin")}
+    installed = []
+    for pid in sorted(installed_all):
+        rec = installed_all[pid]
+        root = Path(rec["installPath"]).expanduser()
+        if not (root / "han-module.json").is_file():
+            continue
+        raw = read_json_loose(root / "han-module.json")
+        version = rec.get("version") if isinstance(rec.get("version"), str) else (
+            raw.get("version") if isinstance(raw, dict) and isinstance(raw.get("version"), str) else None)
+        row = {"id": pid, "version": version, "registered": pid in registered,
+               "add": f"/han:modules add --plugin {pid}"}
+        name = raw.get("name") if isinstance(raw, dict) else None
+        if not row["registered"] and name in by_path:
+            # same module registered from a folder: re-adding by id switches it to follow plugin updates
+            row["registered_by_path"] = True
+        installed.append(row)
+    available = []
+    market_dir = claude_dir() / "plugins" / "marketplaces"
+    try:
+        markets = sorted(d for d in market_dir.iterdir() if d.is_dir())
+    except OSError:
+        markets = []
+    for d in markets:
+        data = read_json_loose(d / ".claude-plugin" / "marketplace.json")
+        plugins = data.get("plugins") if isinstance(data, dict) else None
+        if not isinstance(plugins, list):
+            continue
+        for p in plugins:
+            if not isinstance(p, dict) or not isinstance(p.get("name"), str):
+                continue
+            kw = p.get("keywords")
+            if p.get("category") != MODULE_CATEGORY and not (isinstance(kw, list) and MODULE_CATEGORY in kw):
+                continue
+            pid = f"{p['name']}@{d.name}"
+            if pid in installed_all or not PLUGIN_ID_RE.match(pid):
+                continue
+            desc = p.get("description")
+            available.append({"id": pid, "description": desc if isinstance(desc, str) else "",
+                              "install": f"claude plugin install {pid} --scope user"})
+    out({"installed": installed, "available": available})
     return 0
 
 
@@ -2050,7 +2211,7 @@ def module_run(args):
     return STATUS_EXIT.get(status, 1)
 
 
-MODULE_ACTIONS = {"add": cmd_module_add, "list": cmd_module_list, "remove": cmd_module_remove, "check": cmd_module_check,
+MODULE_ACTIONS = {"add": cmd_module_add, "discover": cmd_module_discover, "list": cmd_module_list, "remove": cmd_module_remove, "check": cmd_module_check,
                   "select": cmd_module_select, "prefer": cmd_module_prefer, "run": cmd_module_run,
                   "disable": cmd_module_set_enabled, "enable": cmd_module_set_enabled}
 
@@ -2200,6 +2361,7 @@ def build_parser():
     md = sub.add_parser("module")
     md.add_argument("action", choices=list(MODULE_ACTIONS))
     md.add_argument("--path")
+    md.add_argument("--plugin")
     md.add_argument("--name")
     md.add_argument("--project")
     md.add_argument("--slot")
@@ -2235,12 +2397,16 @@ def validate_args(args):
         if args.action == "remove" and not args.name:
             raise Fail("--name is required", 2)
     if args.cmd == "module":
-        need = {"add": ["path"], "remove": ["name"], "check": ["name"], "select": ["project", "slot"],
+        need = {"add": [], "discover": [], "remove": ["name"], "check": ["name"], "select": ["project", "slot"],
                 "prefer": ["project", "slot", "name"], "run": ["project", "slot", "platform"], "list": [],
                 "disable": ["name"], "enable": ["name"]}[args.action]
         missing = [f"--{k}" for k in need if not getattr(args, k)]
         if missing:
             raise Fail(f"{', '.join(missing)} required for module {args.action}", 2)
+        if args.action == "add" and bool(args.path) == bool(args.plugin):
+            raise Fail("module add needs exactly one of --path or --plugin", 2)
+        if args.plugin and args.action != "add":
+            raise Fail("--plugin is only for module add", 2)
         if args.report and not args.slot:
             raise Fail("--report needs --slot", 2)
         if args.launch_activity and args.launch_deeplink:

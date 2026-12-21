@@ -2,7 +2,7 @@
 
 *Han* is the Turkish word for a caravanserai: a roadside inn where travellers, traders and craftsmen worked under one roof. Han is a Claude Code plugin that gives you one steady workspace for building AI tools and plugins: an idea is defined, approved, built in waves by parallel agents and independently reviewed.
 
-Han 0.3 is a small **core** plus **methods** and **modules**:
+Han 0.4 is a small **core** plus **methods** and **modules**:
 - The **core** owns the registry of projects and roots, the phases (`define` → `building` → `done`, plus `parked` and `dropped`), the gates, the build flow, the policies and the session hook. It knows no document format.
 - A **method** decides how a project is *defined*: the interview, the documents, the human approvals. Two methods ship built in: `spec` (the default: brief, spec, plan and tasks, or brief and tasks in its fast lane) and `quick` (one scope file with a goal, acceptance items and tasks). You can add your own method as a module.
 - **Modules** fill other slots of the flow, such as compiling and verifying on a platform.
@@ -99,6 +99,12 @@ Register one from a local plugin folder:
 /han:modules add <plugin path>
 ```
 
+Or, for a module plugin installed through a marketplace, by its id (`<name>@<marketplace>`; see below):
+
+```
+/han:modules add <name>@<marketplace>
+```
+
 Han validates the manifest and shows what the module needs on this machine (a missing tool makes it *unavailable*, with a hint, not invalid). `/han:modules list` shows every module's slots and availability; `check` and `remove` work by name. Han keeps the manifest it saw at registration, so re-run `/han:modules add <plugin path>` after updating a module (a changed or missing module shows as stale and is refused until then).
 
 **How selection works.** Han detects each project's platforms from its files (`android`, `ios`, `web`, `cli`, `library`; `desktop` is never detected and can only be set by hand with `platforms --set`). For a slot, a module is selected when it fills that slot, supports one of the project's platforms, allows the project's kind and OS, and has everything it needs installed. If two modules cover the same platform, Han asks once and remembers the answer per project. Modules marked `auto` run without asking; others ask first.
@@ -108,6 +114,10 @@ Han validates the manifest and shows what the module needs on this machine (a mi
 **`fail` versus `blocked`.** `fail` means the project itself failed (the build broke, the app crashed): the report goes back to the builders as the build's one fix round. `blocked` means the environment could not do the check (no device, tool timed out): Han shows the reason and never counts it as a pass; you choose between fixing the environment and rerunning, or recording the skip as a decision.
 
 Module authors: see [docs/modules.md](docs/modules.md) for the manifest and the report formats, and validate sample reports with `han.py contract validate`.
+
+### Module plugins from a marketplace
+
+A marketplace can offer Han modules as ordinary plugins. The convention is one line in the plugin's `marketplace.json` entry: `"category": "han-module"` (or the keyword `"han-module"`). `/han:modules list` and `/han:modules discover` then show, from the marketplaces you have added to Claude Code, which plugins are *available* to install and which installed ones are not yet registered with Han. `/han:modules add <name>@<marketplace>` registers an installed plugin by id; unlike a path registration it follows plugin updates (the install folder changes on every version), and shows as stale only if the plugin is uninstalled or its new manifest is invalid. Han names no plugin or marketplace; `gokhandiker/han-marketplace` is one example source (`claude plugin marketplace add gokhandiker/han-marketplace`). Han only reads Claude Code's plugin files (`CLAUDE_CONFIG_DIR`, default `~/.claude`) and never installs anything itself.
 
 ## Settings and policies
 

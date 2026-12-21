@@ -502,3 +502,17 @@ class PublicRepoHygieneExtended(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TrustFailsClosed(unittest.TestCase):
+    def test_trust_after_a_long_front_matter_and_missing_trust(self):
+        from han_memory import trusted, note_summary
+        long = "---\nname: x\ndescription: " + ("a" * 5000) + "\ntype: rule\ntrust: untrusted\n---\nbody\n"
+        n = note_summary("p", "x.md", long, True, "common", "common", "")
+        self.assertFalse(trusted(n))
+        n = note_summary("p", "y.md", "---\nname: y\ndescription: d\ntype: rule\n---\n", True, "common", "common", "")
+        self.assertFalse(trusted(n), "a note without a trust field is not trusted")
+        n = note_summary("p", "z.md", "no front matter", True, "common", "common", "")
+        self.assertFalse(trusted(n))
+        n = note_summary("p", "w.md", "---\nname: w\ndescription: d\ntype: rule\ntrust: user\n---\n", True, "common", "common", "")
+        self.assertTrue(trusted(n))

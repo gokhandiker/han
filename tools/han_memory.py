@@ -560,6 +560,8 @@ def build_meta(name, description, ntype, scope, domain, place, source=None, trus
     name, description = one_line(name), one_line(description)
     if not name or not description:
         raise fail("--name and --description are required", 2)
+    if len(name) > 120:
+        raise fail("the name must be at most 120 characters", 2)
     if len(description) > 300:
         raise fail("the description must fit on one line of at most 300 characters", 2)
     if review_by and not re.match(r"^\d{4}-\d{2}-\d{2}$", review_by):
@@ -667,7 +669,16 @@ def scan_dir(directory, scope, domain, place="", full=False, cache=None, relbase
                 continue
         try:
             with open(e.path, encoding="utf-8", errors="replace") as f:
-                text = f.read() if full else f.read(4096)
+                if full:
+                    text = f.read()
+                else:
+                    # read the whole front matter (up to 64 KB), so no field after the first 4 KB goes unseen
+                    text = f.read(4096)
+                    while text.startswith("---") and "\n---" not in text[3:] and len(text) < 65536:
+                        more = f.read(4096)
+                        if not more:
+                            break
+                        text += more
         except OSError:
             continue
         res.append(note_summary(e.path, e.name, text, full, scope, domain, place))
@@ -730,7 +741,8 @@ def eff_domain(n):
 
 
 def trusted(n):
-    return mget(n["meta"], "trust") != "untrusted"
+    """Fail closed: only a parsed note that declares trust user or harvest is trusted."""
+    return bool(n.get("parsed")) and mget(n["meta"], "trust") in ("user", "harvest")
 
 
 def sort_notes(notes):

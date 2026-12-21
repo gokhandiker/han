@@ -50,7 +50,7 @@ class Base(unittest.TestCase):
         inp.write_text(json.dumps({"contract": contract, "project": str(self.proj), **fields}))
         code = method.main([action, "--project", str(self.proj), "--input", str(inp), "--output", str(out)])
         result = json.loads(out.read_text())
-        self.assertEqual(han.validate_contract(result["contract"], result, project=str(self.proj)), [], result["contract"])
+        self.assertEqual(han.validate_contract(result["contract"], result, project=fields.get("docs_base", str(self.proj))), [], result["contract"])
         return code, result
 
     def scope(self, text=GOOD_EN):
@@ -73,6 +73,34 @@ class Scaffold(Base):
             self.assertIn(heading, text)
             self.assertIn("# demo", text)
             self.assertNotIn("{{", text)
+
+    def test_existing_adds_current_state_and_stays_valid(self):
+        for lang, heading in (("en", "## Current state"), ("tr", "## Mevcut durum")):
+            shutil.rmtree(self.proj / "han")
+            self.call("scaffold", name="demo", language=lang, lane="standard", kind="personal")
+            self.assertNotIn(heading, self.text())
+            self.assertNotIn("han:existing", self.text())
+            shutil.rmtree(self.proj / "han")
+            code, r = self.call("scaffold", name="demo", language=lang, lane="standard", kind="personal",
+                                existing=True, archives=["han/archive/2026-01-01-a"])
+            self.assertEqual((code, r["status"]), (0, "ok"))
+            text = self.text()
+            self.assertIn(heading, text)
+            self.assertIn("- `han/archive/2026-01-01-a`", text)
+            self.assertNotIn("{{", text)
+            self.assertNotIn("han:existing", text)
+            _, rep = self.call("report")
+            self.assertFalse(any("headings" in e for e in rep["gate"]["errors"]), rep["gate"]["errors"])
+
+    def test_documents_live_under_docs_base_when_given(self):
+        ws = self.tmp / "ws"
+        ws.mkdir()
+        code, r = self.call("scaffold", name="demo", language="en", lane="standard", kind="work", docs_base=str(ws))
+        self.assertEqual((code, r["status"]), (0, "ok"))
+        self.assertTrue((ws / "han" / "scope.md").is_file())
+        self.assertFalse((self.proj / "han" / "scope.md").exists())
+        _, rep = self.call("report", docs_base=str(ws))
+        self.assertEqual(rep["stage"], "draft")
 
     def test_untouched_template_is_not_ready(self):
         self.call("scaffold", name="demo", language="en", lane="standard", kind="work")

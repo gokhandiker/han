@@ -1,6 +1,6 @@
 # Han design
 
-Han (a Turkish caravanserai-workshop where many crafts work under one roof) is a Claude Code plugin that gives one steady workspace for building AI tools and plugins. Han 0.3 is a **method-agnostic core** plus **method modules**: the core keeps the registry, the phases, the policies and the build flow; how a project is *defined* (interview, documents, approvals) belongs to a method module in the `define` slot. Han ships two: `spec` (brief, spec, plan, tasks; the default) and `quick` (one scope file). Everything except the name is in English. Documents Han writes for a project and chat summaries use the language in settings (`en` default, `tr` optional).
+Han (a Turkish caravanserai-workshop where many crafts work under one roof) is a Claude Code plugin that gives one steady workspace for building AI tools and plugins. Han (0.3 and later) is a **method-agnostic core** plus **method modules**: the core keeps the registry, the phases, the policies and the build flow; how a project is *defined* (interview, documents, approvals) belongs to a method module in the `define` slot. Han ships two: `spec` (brief, spec, plan, tasks; the default) and `quick` (one scope file). Everything except the name is in English. Documents Han writes for a project and chat summaries use the language in settings (`en` default, `tr` optional).
 
 This file is the contract all parts follow. If code and this file disagree, fix one of them in the same change. The define contract (what a method module must provide) is [define.md](define.md); the build-slot module contract is [modules.md](modules.md); the documents of the built-in methods are described by their own guides under `modules/<name>/guides/`.
 
@@ -32,7 +32,7 @@ han/                                   (this repository)
   tools/han.py, tools/test_han.py, tools/fixtures/
   modules/spec/                        built-in method: han-module.json, tools/method.py, guides/, templates/, tests/
   modules/quick/                       built-in method: same shape
-  templates/en/, templates/tr/         core project files only: CLAUDE.md, README.md
+  templates/en/, templates/tr/         core project files only: CLAUDE.md, README.md, claude-block.md (adopt)
   defaults/config.json, defaults/plugins.json
   docs/design.md, docs/define.md, docs/modules.md, README.md, LICENSE (MIT), .gitignore
 
@@ -42,8 +42,11 @@ han/                                   (this repository)
 <root>/<project>/                      (a project Han manages)
   CLAUDE.md  README.md  .gitignore     written by the core; CLAUDE.md lists the method's documents
   han/…                                the method's documents (names come from the method; `define report` lists them)
+  han/archive/<date>-<slug>/           earlier work cycles (the method's documents of each finished cycle)
   han/runs/                            define and module runs (git-ignored)
 ```
+
+An adopted project is an existing folder with the same `han/` folder added; there Han also owns one marked block in `CLAUDE.md` and one in `.gitignore` (see Adoption and cycles).
 
 Skills, agents and hooks call the tool as `python3 "${CLAUDE_PLUGIN_ROOT}/tools/han.py" <command>`.
 
@@ -55,6 +58,7 @@ Skills, agents and hooks call the tool as `python3 "${CLAUDE_PLUGIN_ROOT}/tools/
   "parallel_devices": false,
   "default_method": "spec",
   "disabled_modules": [],
+  "workspaces_dir": null,
   "roots": [
     {"id": "personal", "path": "~/projects/personal", "kind": "personal", "description": "Personal projects"},
     {"id": "work", "path": "~/projects/work", "kind": "work", "description": "Work projects"}
@@ -69,6 +73,7 @@ Skills, agents and hooks call the tool as `python3 "${CLAUDE_PLUGIN_ROOT}/tools/
 - `language`: `en` | `tr`. `parallel_devices`: `true` lets `/han:build` run module steps for several platforms in parallel.
 - `default_method`: the method `new` uses without `--method`; must be a registered, enabled method (`config set default_method NAME` checks).
 - `disabled_modules`: built-in modules switched off with `module disable`; a disabled method cannot be chosen for new projects, and a project using it is refused with a hint until it is enabled.
+- `workspaces_dir`: where adopted projects keep their documents when adopted with outside documents (default `<data home>/workspaces`; `config set workspaces_dir ABSOLUTE_PATH`). Each project gets `<workspaces_dir>/<name>/`.
 - `roots`: where projects are created. `id` matches `^[a-z0-9][a-z0-9-]*$`; `path` may start with `~`; `kind` is `personal` | `work`. The defaults are placeholders; `/han:config` asks for real roots on first use.
 - `policies.<kind>.git_email`: when set, `new` writes it as the repo-local `user.email`. `ai_attribution`: when false, commits made by the build flow carry no AI co-author or "generated with" lines.
 
@@ -79,13 +84,17 @@ Skills, agents and hooks call the tool as `python3 "${CLAUDE_PLUGIN_ROOT}/tools/
   "method": "spec", "lane": "standard", "phase": "define", "stage": "brief-approved",
   "status_line": "brief approved", "next": {"text": "Run /han:spec …", "command": "/han:spec"},
   "language": "en", "created": "YYYY-MM-DD", "updated": "YYYY-MM-DD",
-  "platforms": [], "platforms_manual": false, "module_prefs": {}}]
+  "platforms": [], "platforms_manual": false, "module_prefs": {},
+  "adopted": false, "docs": "inside", "docs_base": "/abs/path/my-tool",
+  "cycle": 1, "cycles": [], "cycle_started": "YYYY-MM-DD"}]
 ```
 
 - `name` matches `^[a-z0-9][a-z0-9-]*$` and is unique. `language` is fixed at `new`.
 - `method`: the define module chosen at `new`, never changed afterwards (it would orphan the documents). `lane`: opaque, from the method (the spec method offers `standard` and `fast`). `stage`: the method's own current step, opaque to the core. `status_line` and `next` are a cache of the last method report so `list`, `where`, `status` and the session hook never run a module.
 - `phase` is the core's: `define` → `building` → `done`, plus `parked` and `dropped`. Details in [define.md](define.md) (Lifecycle).
 - `platforms`, `module_prefs`: see [modules.md](modules.md).
+- `docs`: `inside` (the documents are in the project folder; `new` always does this, and a missing value is read as `inside`) or `outside` (a separate workspace). `docs_base`: the folder that holds `han/` (the project path, or the workspace). Define requests carry it as `docs_base`; see [define.md](define.md). `path` is always the code folder, and `where` matches it.
+- `adopted`: true when the project was registered with `adopt` (also `claude_md_created` and `gitignore_created`, so `detach` knows whether it may delete those files). `cycle`: the number of the running work cycle (default 1); `cycles`: finished cycles `{cycle, title, archived_to, started, finished}`.
 - Entries written by Han 0.2 (no `method`) are read as method `spec`: the old phase becomes the stage, `full` becomes `standard`.
 
 ## Plugins: `plugins.json`
@@ -132,6 +141,9 @@ JSON on stdout for every command except `context`; errors to stderr. Exit 1 on v
 | `config get [key]` / `config set <key> <value>` | `language`, `parallel_devices`, `default_method`, and `policies.<kind>.<field>` (dotted). |
 | `root add --id ID --path PATH --kind personal\|work [--description TEXT]` / `root remove --id ID` / `root list` | Manage roots; `add` expands `~`, normalises the path, rejects a path that exists but is not a directory, requires the parent to exist. |
 | `new --name N --root R [--method M] [--lane L] [--language en\|tr]` | Refuse if the name exists or the folder is non-empty. Create the folder, `git init -b main`, set `user.email` per policy, run the method's `scaffold`, write the core `CLAUDE.md`, `README.md` and `.gitignore`, detect platforms, register the project. Prints the entry plus `docs_dir`, `docs` (from the method's report) and absolute `guides`. |
+| `adopt --path DIR --name N [--root R \| --kind K] [--method M] [--lane L] [--language X] [--git-init] [--docs outside\|inside]` | Adopt an existing folder in place (see Adoption and cycles). Prints the entry plus `docs_dir`, `docs` (the report's documents), `docs_mode`, `guides`, `warnings` and what was touched. |
+| `detach --name N` | Unregister a project; for an adopted one remove Han's blocks from `CLAUDE.md` and `.gitignore`; `han/` stays. |
+| `cycle --name N --title SLUG` | Archive the documents of a `done` or `dropped` project and scaffold a new cycle. |
 | `list` / `where [--cwd PATH]` | All projects with `phase`, `stage`, `method`, `lane`, `kind`, `path` and `next`; the project containing cwd, or `null`. |
 | `phase --name N --to TARGET [--approved]` | See Lifecycle. Replaces the 0.2 `phase --set`. |
 | `check --name N [--to T]` | Dry run of the gate for T (`define:<stage>` names are given without the prefix, plus `build` and `done`); without `--to`, the current report's gate. `--stage` is a deprecated alias of `--to`. |
@@ -147,9 +159,26 @@ JSON on stdout for every command except `context`; errors to stderr. Exit 1 on v
 | `context [--cwd PATH]` | For the SessionStart hook: plain text ≤ 2,000 characters, one line for the project (name, kind, method, lane, phase, stage, status line, next text) and the registered plugins filtered to its kind. Never runs a module, never fails the session. |
 | `policy --project N` | The effective policy for the project's kind. |
 
+## Adoption and cycles
+
+**Adopt.** `adopt` registers a folder that already exists, where it is. Refused: a path that is not a directory, `/`, `$HOME`, a configured root itself, a path inside or containing a registered project, a folder that already has `han/`, a folder that is not a git work tree (exit 2 with the hint to run `git init` or pass `--git-init`, which initialises git and changes nothing else), a kind that cannot be determined (the kind comes from the root containing the path, else `--kind`), and a method not allowed for the kind or root. **Where the documents go.** Outside (the default): `<workspaces_dir>/<name>/han/…`, with `han/runs/` and `han/archive/` beside the documents, in a workspace that is its own git repo (`git init -b main`, `.gitignore` with `han/runs/`); the workspace must not exist non-empty. Han writes nothing into the project (no `han/`, no `CLAUDE.md` or `.gitignore` change; only `--git-init`, when given, touches the project's git); `where` and the session hook still match the code folder and report the documents folder. Inside (`--docs inside`): what follows. The workspace is committed by Han itself after adopt and after each `cycle` (policy `git_email` if set, no attribution); `/han:build` commits document changes there. A failed outside adopt removes the workspace it created. After a `detach` the workspace stays, so adopting the same name again needs that folder moved or removed first.
+
+What Han touches in the repository with `--docs inside`, and nothing else:
+- `han/` (new): the method's documents, scaffolded with `existing: true`.
+- `CLAUDE.md`: a block between `<!-- han:start -->` and `<!-- han:end -->`, rendered from `templates/<lang>/claude-block.md` (the method, the lane, the documents and where decisions go). Appended after a blank line, replaced in place when a block exists, the file created with only the block when missing.
+- `.gitignore`: a block between `# han:start` and `# han:end` ignoring `han/runs/`, same rules.
+- Never `README.md`, never `user.email`: when the policy's `git_email` differs from the repository's effective one, the result carries a warning.
+Any failure removes `han/` (and a `.git` that `--git-init` created) and restores `CLAUDE.md` and `.gitignore` byte for byte, or deletes them if they did not exist. `/han:build` in an adopted project moves off the repo's default branch before the first commit of a cycle (`han/<project>-c<cycle>`); Han never pushes on its own.
+
+**Detach.** `detach` unregisters; for an outside project the workspace stays and its path is printed; for an inside adopted project it removes the two blocks (deleting `CLAUDE.md` or `.gitignore` only when Han created it and the block was all it contained). `han/` is left in place.
+
+**Cycles.** `done` ends a cycle, not the project. `cycle` (phase `done` or `dropped`) moves the method's documents to `han/archive/<date>-<slug>/`, keeps the decisions document (project-level and continuous for every method: when a method's decisions log is its how-document, the core keeps `han/decisions.md`, seeds it at the first `cycle` from the archived document's dated list entries and routes `decision` updates there), re-runs the method's scaffold with `existing: true` and `archives`, and puts the project back in `define` with the next cycle number. The idea guides of both methods read the README, layout, build and test setup and every archive folder before interviewing, and interview about this cycle's change only. Moves are rolled back when the scaffold fails.
+
 ## Flow
 
 **idea** (`/han:idea [idea text]`): `init` → roots (config flow if placeholders) → choose the method (`define methods`; default from config; `quick` offered for small work) and lane → root and name → `new` → `define guide --which idea` and follow it: the method's guide interviews, writes the first documents, dry-runs the gate and, after the user's explicit yes, runs `phase … --approved`.
+
+**idea, existing folder or finished project**: in a git work tree that is not a Han project `/han:idea` offers to adopt it (`adopt`); in a `done` or `dropped` project it offers a new cycle (`cycle`). Both continue with the method's idea guide.
 
 **spec** (`/han:spec [project]`): `define report` → `define guide --which define` and follow it. A method without a define guide says so and the skill points to `/han:build` when the report is `ready`.
 

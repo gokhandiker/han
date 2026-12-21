@@ -1,6 +1,12 @@
 # {{name}} — scope
 Status: draft
 
+<!-- han:existing -->
+## Current state
+<!-- Existing project: what is there today, from what you read (README, layout, build and test setup, archived cycles), with file references. Only this cycle's change is in scope, not the whole product. -->
+{{archives}}
+
+<!-- /han:existing -->
 ## Goal
 <!-- One short paragraph: what this work achieves and for whom. -->
 

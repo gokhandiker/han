@@ -36,7 +36,7 @@ class Base(unittest.TestCase):
         code = method.main([action, "--project", str(project), "--input", str(inp), "--output", str(out)])
         result = json.loads(out.read_text())
         out_contract = result["contract"]
-        self.assertEqual(han.validate_contract(out_contract, result, project=str(project)), [], out_contract)
+        self.assertEqual(han.validate_contract(out_contract, result, project=fields.get("docs_base", str(project))), [], out_contract)
         return code, result
 
     def project(self, name="demo", lang="en", lane="standard", docs=("brief", "spec", "plan", "tasks"), state=True):
@@ -520,6 +520,49 @@ class Scaffold(Base):
 
     def strip_comments(self, text):
         return re.sub(r"<!--.*?-->", "", text, flags=re.S)
+
+    def test_existing_adds_current_state_to_the_brief_only(self):
+        for lang, heading in (("en", "## Current state"), ("tr", "## Mevcut durum")):
+            plain, _, _ = self.scaffold(lang)
+            self.assertNotIn(heading, (plain / "han" / "brief.md").read_text(encoding="utf-8"))
+            self.assertNotIn("han:existing", (plain / "han" / "brief.md").read_text(encoding="utf-8"))
+            proj = self.tmp / f"ex-{lang}"
+            proj.mkdir()
+            code, res = self.call("scaffold", proj, name="demo", language=lang, lane="standard", kind="work",
+                                  existing=True, archives=["han/archive/2026-01-01-a", "han/archive/2026-01-02-b"])
+            self.assertEqual((code, res["status"]), (0, "ok"))
+            brief = (proj / "han" / "brief.md").read_text(encoding="utf-8")
+            self.assertIn(heading, brief)
+            self.assertIn("- `han/archive/2026-01-02-b`", brief)
+            self.assertNotIn("han:existing", brief)
+            self.assertNotIn("{{", brief)
+            self.assertNotIn("Current state", (proj / "han" / "spec.md").read_text(encoding="utf-8"))
+            code, rep = self.call("report", proj)
+            self.assertFalse(any("heading" in e for e in rep["gate"]["errors"]), rep["gate"]["errors"])
+
+    def test_documents_live_under_docs_base_when_given(self):
+        code_dir, ws = self.tmp / "code", self.tmp / "ws"
+        code_dir.mkdir()
+        ws.mkdir()
+        code, res = self.call("scaffold", code_dir, name="demo", language="en", lane="standard", kind="work",
+                              existing=True, docs_base=str(ws))
+        self.assertEqual((code, res["status"]), (0, "ok"))
+        self.assertTrue((ws / "han" / "brief.md").is_file())
+        self.assertFalse((code_dir / "han").exists())
+        code, rep = self.call("report", code_dir, docs_base=str(ws))
+        self.assertEqual(rep["stage"], "idea")
+        self.assertEqual(sorted(p.name for p in code_dir.iterdir()), [])
+
+    def test_existing_keeps_a_present_decisions_document(self):
+        proj = self.tmp / "keep"
+        (proj / "han").mkdir(parents=True)
+        (proj / "han" / "decisions.md").write_text("# kept\n", encoding="utf-8")
+        code, res = self.call("scaffold", proj, name="demo", language="en", lane="standard", kind="work", existing=True)
+        self.assertEqual((code, res["status"]), (0, "ok"))
+        self.assertIn("han/decisions.md", res["files"])
+        self.assertEqual((proj / "han" / "decisions.md").read_text(encoding="utf-8"), "# kept\n")
+        code, res = self.call("scaffold", proj, name="demo", language="en", lane="standard", kind="work")
+        self.assertEqual(res["status"], "fail")
 
     def fill(self, proj, lang, lane):
         docs = proj / "han"

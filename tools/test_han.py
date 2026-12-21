@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -26,6 +27,8 @@ import json, os, sys, time
 action, project, inp, outp = sys.argv[1], sys.argv[3], sys.argv[5], sys.argv[7]
 mode = os.environ.get("FAKE_MODE", "")
 d = json.load(open(inp))
+if (mode != "legacy" or action != "scaffold") and d.get("docs_base"):
+    project = d["docs_base"]
 st_path = os.path.join(project, "han", "fake.json")
 STAGES = ["draft", "review", "approved"]
 
@@ -113,7 +116,7 @@ def fake_define_manifest(name="fake", **over):
             "entry": {"type": "cli", "argv": [PY, "${MODULE_ROOT}/fake_define.py", "{action}", "--project", "{project}",
                                               "--input", "{input}", "--output", "{output}"]},
             "guides": {"idea": "${MODULE_ROOT}/guides/idea.md", "define": "${MODULE_ROOT}/guides/define.md"},
-            "lanes": ["standard", "quick"], "default_lane": "standard", "timeout_s": 60}
+            "lanes": ["standard", "quick"], "default_lane": "standard", "timeout_s": 60, "docs_base": True}
     slot.update(over)
     return {"schema": 1, "name": name, "version": "0.1.0", "summary": "A fake method.", "slots": [slot]}
 
@@ -1437,7 +1440,7 @@ Print a greeting.
         r = self.ok("new", "--name", "e2e", "--root", "personal", "--method", "quick")
         proj = Path(r["path"])
         self.assertEqual((r["method"], r["lane"], r["phase"], r["stage"]), ("quick", "standard", "define", "draft"))
-        self.assertEqual(r["docs"]["all"], ["han/scope.md"])
+        self.assertEqual(r["docs"]["all"], ["han/scope.md", "han/decisions.md"])
         self.assertTrue(r["guides"]["idea"])
         self.assertIsNone(r["guides"]["define"])
         self.assertIn("`han/scope.md`", (proj / "CLAUDE.md").read_text())
@@ -1468,7 +1471,7 @@ Print a greeting.
                                                     {"type": "decision", "text": "Use stdlib only"}]}))
         res = self.ok("define", "update", "--name", "e2e", "--file", str(actions))
         self.assertEqual((res["ok"], res["applied"]), (True, 3))
-        self.assertIn("- 2026-01-02: Use stdlib only", (proj / "han" / "scope.md").read_text())
+        self.assertIn("## 2026-01-02 - Use stdlib only", (proj / "han" / "decisions.md").read_text())
         r = self.ok("phase", "--name", "e2e", "--to", "done")
         self.assertEqual((r["phase"], r["status_line"], r["next"]), ("done", "approved, 2/2 tasks done", None))
 
@@ -1621,11 +1624,1069 @@ class Shipped(unittest.TestCase):
     def test_shipped_core_templates_are_method_free(self):
         for lang in ("en", "tr"):
             names = sorted(p.name for p in (REPO / "templates" / lang).iterdir())
-            self.assertEqual(names, ["CLAUDE.md", "README.md"])
+            self.assertEqual(names, ["CLAUDE.md", "README.md", "claude-block.md"])
             for f in names:
                 text = (REPO / "templates" / lang / f).read_text(encoding="utf-8")
                 for word in ("brief", "spec.md", "plan.md", "tasks.md", "WHEN"):
                     self.assertNotIn(word, text, f"{lang}/{f}: {word}")
+
+
+class AdoptBase(Base):
+    README = b"# Old project\n\nSome text without a trailing newline"
+    CLAUDE = b"# Rules\r\nKeep this \xc3\xa7 exactly.\n"
+    IGNORE = b"build/\n*.log\n"
+
+    def setUp(self):
+        super().setUp()
+        self.use_fake_method()
+        self.old = self.roots / "p" / "old"
+
+    def make_repo(self, path=None, claude=True, ignore=True, readme=True, git=True):
+        path = path or self.old
+        path.mkdir(parents=True)
+        if git:
+            subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+        if readme:
+            (path / "README.md").write_bytes(self.README)
+        if claude:
+            (path / "CLAUDE.md").write_bytes(self.CLAUDE)
+        if ignore:
+            (path / ".gitignore").write_bytes(self.IGNORE)
+        return path
+
+    def adopt(self, path, *extra, name="old"):
+        extra = extra if "--docs" in extra else ("--docs", "inside", *extra)
+        return self.ok("adopt", "--path", str(path), "--name", name, *extra)
+
+    def adopt_fails(self, path, *extra, name="old", code=1):
+        extra = extra if "--docs" in extra else ("--docs", "inside", *extra)
+        c, _, err = self.run_han("adopt", "--path", str(path), "--name", name, *extra)
+        self.assertEqual(c, code, err)
+        return err
+
+
+class Adopt(AdoptBase):
+    def test_happy_path_touches_only_the_marked_blocks(self):
+        proj = self.make_repo()
+        r = self.adopt(proj)
+        self.assertEqual((r["adopted"], r["cycle"], r["cycles"], r["root"], r["kind"], r["phase"], r["stage"]),
+                         (True, 1, [], "personal", "personal", "define", "draft"))
+        self.assertEqual(r["path"], str(proj))
+        self.assertEqual((proj / "README.md").read_bytes(), self.README)
+        claude = (proj / "CLAUDE.md").read_bytes()
+        self.assertTrue(claude.startswith(self.CLAUDE + b"\n<!-- han:start -->\n"))
+        self.assertTrue(claude.endswith(b"<!-- han:end -->\n"))
+        self.assertIn(b"Han block: fake, lane standard\nDocs: `han/fake.md`, `han/decisions.md`\nDecisions: han/decisions.md", claude)
+        ignore = (proj / ".gitignore").read_bytes()
+        self.assertEqual(ignore, self.IGNORE + b"\n# han:start\nhan/runs/\n# han:end\n")
+        self.assertTrue((proj / "han" / "fake.md").is_file())
+        self.assertTrue((proj / "han" / "decisions.md").is_file())
+        self.assertEqual(r["touched"], {"CLAUDE.md": "appended", ".gitignore": "appended", "git_init": False})
+        self.assertEqual(r["warnings"], [])
+        self.assertEqual(r["docs_dir"], str(proj / "han"))
+        entry = self.entry("old")
+        self.assertEqual((entry["adopted"], entry["cycle"], entry["claude_md_created"]), (True, 1, False))
+        runs = list((proj / "han" / "runs").glob("*/define-scaffold/input.json"))
+        self.assertEqual(len(runs), 1)
+        self.assertIs(json.loads(runs[0].read_text())["existing"], True)
+        status = subprocess.run(["git", "-C", str(proj), "check-ignore", "han/runs/x"], capture_output=True, text=True)
+        self.assertEqual(status.returncode, 0)
+
+    def test_where_inside_an_adopted_project(self):
+        proj = self.make_repo()
+        (proj / "src").mkdir()
+        self.adopt(proj)
+        r = self.ok("where", "--cwd", str(proj / "src"))
+        self.assertEqual((r["name"], r["adopted"], r["cycle"], r["phase"]), ("old", True, 1, "define"))
+
+    def test_missing_claude_md_and_gitignore_are_created(self):
+        proj = self.make_repo(claude=False, ignore=False)
+        r = self.adopt(proj)
+        text = (proj / "CLAUDE.md").read_text()
+        self.assertTrue(text.startswith("<!-- han:start -->\n") and text.endswith("<!-- han:end -->\n"))
+        self.assertEqual((proj / ".gitignore").read_text(), "# han:start\nhan/runs/\n# han:end\n")
+        self.assertEqual(r["touched"]["CLAUDE.md"], "created")
+        self.assertTrue(self.entry("old")["claude_md_created"])
+        self.assertEqual((proj / "README.md").read_bytes(), self.README)
+
+    def test_existing_block_is_replaced_not_duplicated(self):
+        text = "intro\n\n<!-- han:start -->\nold words\n<!-- han:end -->\n\ntail\n"
+        new, how, _ = han.put_block(text, han.CLAUDE_BLOCK_MARKERS, "fresh")
+        self.assertEqual((how, new), ("replaced", "intro\n\n<!-- han:start -->\nfresh\n<!-- han:end -->\n\ntail\n"))
+        self.assertEqual(han.remove_block(new, han.CLAUDE_BLOCK_MARKERS), "intro\n\ntail\n")
+        self.assertIsNone(han.remove_block("no block", han.CLAUDE_BLOCK_MARKERS))
+
+    def test_kind_from_the_containing_root_else_kind_option(self):
+        work = self.make_repo(self.roots / "w" / "job")
+        self.assertEqual(self.adopt(work, name="job")["kind"], "work")
+        outside = self.make_repo(self.tmp / "elsewhere" / "tool")
+        err = self.adopt_fails(outside, name="tool")
+        self.assertIn("--kind", err)
+        self.assertEqual(self.adopt(outside, "--kind", "personal", name="tool")["root"], None)
+        mixed = self.make_repo(self.roots / "p" / "mixed")
+        err = self.adopt_fails(mixed, "--kind", "work", name="mixed")
+        self.assertIn("disagrees", err)
+        explicit = self.make_repo(self.tmp / "x" / "e")
+        self.assertEqual(self.adopt(explicit, "--root", "work", name="e")["kind"], "work")
+
+    def test_method_policy_is_checked(self):
+        self.use_fake_method("narrow", kinds=["personal"])
+        work = self.make_repo(self.roots / "w" / "job")
+        err = self.adopt_fails(work, "--method", "narrow", name="job")
+        self.assertIn("not allowed for work", err)
+        self.assertFalse((work / "han").exists())
+        self.use_fake_method("rooted", roots=["work"])
+        err = self.adopt_fails(self.make_repo(), "--method", "rooted")
+        self.assertIn("not allowed in root", err)
+
+    def test_refusals(self):
+        self.assertIn("not exist", self.adopt_fails(self.tmp / "nope"))
+        f = self.tmp / "file.txt"
+        f.write_text("x")
+        self.assertIn("not a directory", self.adopt_fails(f))
+        self.assertIn("filesystem root", self.adopt_fails("/", "--kind", "personal"))
+        fake_home = self.tmp / "fakehome"
+        fake_home.mkdir()
+        with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+            self.assertIn("home folder", self.adopt_fails(fake_home, "--kind", "personal"))
+            self.assertIn("home folder", self.adopt_fails("~", "--kind", "personal"))
+        (self.roots / "p").mkdir(exist_ok=True)
+        self.assertIn("root 'personal' itself", self.adopt_fails(self.roots / "p"))
+        proj = self.make_project("demo")
+        (proj / "sub").mkdir()
+        self.assertIn("registered project 'demo'", self.adopt_fails(proj / "sub", "--kind", "personal"))
+        self.assertIn("registered project 'demo'", self.adopt_fails(proj, "--kind", "personal"))
+        self.assertIn("contains the registered project", self.adopt_fails(proj.parent, "--kind", "personal"))
+        managed = self.make_repo()
+        (managed / "han").mkdir()
+        self.assertIn("already exists", self.adopt_fails(managed))
+        ok = self.make_repo(self.roots / "p" / "fine")
+        self.adopt(ok, name="fine")
+        self.assertIn("already exists", self.adopt_fails(self.make_repo(self.roots / "p" / "other"), name="fine"))
+
+    def test_not_a_git_work_tree_is_refused_with_a_hint(self):
+        proj = self.make_repo(git=False)
+        err = self.adopt_fails(proj, code=2)
+        self.assertIn("git init", err)
+        self.assertIn("--git-init", err)
+        self.assertFalse((proj / "han").exists())
+        self.assertFalse((proj / ".git").exists())
+        self.assertEqual((proj / "CLAUDE.md").read_bytes(), self.CLAUDE)
+
+    def test_git_init_changes_nothing_else(self):
+        proj = self.make_repo(git=False)
+        r = self.adopt(proj, "--git-init")
+        self.assertTrue((proj / ".git").is_dir())
+        self.assertTrue(r["touched"]["git_init"])
+        self.assertEqual((proj / "README.md").read_bytes(), self.README)
+        head = subprocess.run(["git", "-C", str(proj), "symbolic-ref", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(head, "refs/heads/main")
+
+    def test_email_policy_mismatch_warns_and_never_sets_the_email(self):
+        proj = self.make_repo()
+        subprocess.run(["git", "-C", str(proj), "config", "--local", "user.email", "repo@example.com"], check=True)
+        self.ok("config", "set", "policies.personal.git_email", "me@example.com")
+        r = self.adopt(proj)
+        self.assertEqual(len(r["warnings"]), 1)
+        self.assertIn("me@example.com", r["warnings"][0])
+        self.assertIn("repo@example.com", r["warnings"][0])
+        email = subprocess.run(["git", "-C", str(proj), "config", "--local", "user.email"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(email, "repo@example.com")
+
+    def test_email_policy_match_is_silent(self):
+        proj = self.make_repo()
+        subprocess.run(["git", "-C", str(proj), "config", "--local", "user.email", "me@example.com"], check=True)
+        self.ok("config", "set", "policies.personal.git_email", "me@example.com")
+        self.assertEqual(self.adopt(proj)["warnings"], [])
+
+    def test_scaffold_failure_rolls_back_everything(self):
+        proj = self.make_repo()
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "scaffold-fail"}):
+            self.adopt_fails(proj)
+        self.assertFalse((proj / "han").exists())
+        self.assertEqual((proj / "CLAUDE.md").read_bytes(), self.CLAUDE)
+        self.assertEqual((proj / ".gitignore").read_bytes(), self.IGNORE)
+        self.assertEqual(self.ok("list"), [])
+
+    def test_late_failure_restores_files_byte_for_byte(self):
+        for git in (True, False):
+            with self.subTest(git=git):
+                path = self.roots / "p" / f"late{git}"
+                proj = self.make_repo(path, git=git)
+                with mock.patch.object(han, "detect_platforms", side_effect=han.Fail("boom")):
+                    self.adopt_fails(proj, *([] if git else ["--git-init"]), name=f"late{git}")
+                self.assertFalse((proj / "han").exists())
+                self.assertEqual((proj / "CLAUDE.md").read_bytes(), self.CLAUDE)
+                self.assertEqual((proj / ".gitignore").read_bytes(), self.IGNORE)
+                self.assertEqual((proj / "README.md").read_bytes(), self.README)
+                self.assertEqual((proj / ".git").exists(), git)
+                self.assertEqual(self.ok("list"), [])
+
+    def test_late_failure_removes_files_han_would_have_created(self):
+        proj = self.make_repo(claude=False, ignore=False)
+        with mock.patch.object(han, "detect_platforms", side_effect=han.Fail("boom")):
+            self.adopt_fails(proj)
+        self.assertFalse((proj / "CLAUDE.md").exists())
+        self.assertFalse((proj / ".gitignore").exists())
+        self.assertFalse((proj / "han").exists())
+
+
+class Detach(AdoptBase):
+    def test_detach_removes_blocks_and_keeps_han(self):
+        proj = self.make_repo()
+        self.adopt(proj)
+        r = self.ok("detach", "--name", "old")
+        self.assertEqual((r["detached"], r["han_kept"], r["adopted"]), ("old", True, True))
+        self.assertIn("han/", r["message"])
+        self.assertEqual((proj / "CLAUDE.md").read_bytes(), self.CLAUDE)
+        self.assertEqual((proj / ".gitignore").read_bytes(), self.IGNORE)
+        self.assertEqual((proj / "README.md").read_bytes(), self.README)
+        self.assertTrue((proj / "han" / "fake.md").is_file())
+        self.assertEqual(self.ok("list"), [])
+        self.assertEqual(self.run_han("detach", "--name", "old")[0], 1)
+
+    def test_detach_deletes_files_han_created_when_only_the_block_was_in_them(self):
+        proj = self.make_repo(claude=False, ignore=False)
+        self.adopt(proj)
+        r = self.ok("detach", "--name", "old")
+        self.assertEqual(r["removed"], {"CLAUDE.md": "deleted", ".gitignore": "deleted"})
+        self.assertFalse((proj / "CLAUDE.md").exists())
+        self.assertTrue((proj / "han").is_dir())
+
+    def test_detach_keeps_a_created_file_that_gained_other_content(self):
+        proj = self.make_repo(claude=False)
+        self.adopt(proj)
+        with open(proj / "CLAUDE.md", "a") as f:
+            f.write("\nmine\n")
+        self.ok("detach", "--name", "old")
+        self.assertEqual((proj / "CLAUDE.md").read_text(), "\nmine\n")
+
+    def test_detach_of_a_new_project_only_unregisters(self):
+        r = self.ok("new", "--name", "mine", "--root", "personal")
+        proj = Path(r["path"])
+        before = (proj / "CLAUDE.md").read_bytes()
+        out = self.ok("detach", "--name", "mine")
+        self.assertEqual((out["adopted"], out["removed"], out["han_kept"]), (False, {}, True))
+        self.assertEqual((proj / "CLAUDE.md").read_bytes(), before)
+        self.assertTrue(proj.is_dir())
+        self.assertEqual(self.ok("list"), [])
+
+
+class Cycles(AdoptBase):
+    def finish(self, name, phase="done"):
+        projects = json.loads((self.home / "projects.json").read_text())
+        for p in projects:
+            if p["name"] == name:
+                p["phase"] = phase
+        (self.home / "projects.json").write_text(json.dumps(projects))
+
+    def test_cycle_archives_documents_and_starts_again(self):
+        r = self.ok("new", "--name", "mine", "--root", "personal")
+        proj = Path(r["path"])
+        actions = self.tmp / "a.json"
+        actions.write_text(json.dumps({"actions": [{"type": "decision", "text": "Keep it small"}]}))
+        self.ok("define", "update", "--name", "mine", "--file", str(actions))
+        (proj / "han" / "fake.md").write_text("cycle one\n")
+        decisions = (proj / "han" / "decisions.md").read_text()
+        self.assertIn("Keep it small", decisions)
+        self.finish("mine")
+        out = self.ok("cycle", "--name", "mine", "--title", "first-round")
+        self.assertEqual((out["phase"], out["stage"], out["cycle"]), ("define", "draft", 2))
+        self.assertEqual(out["archived_to"], "han/archive/2026-01-02-first-round")
+        self.assertEqual((proj / "han/archive/2026-01-02-first-round/fake.md").read_text(), "cycle one\n")
+        self.assertEqual((proj / "han" / "fake.md").read_text(), "# mine\n")
+        self.assertEqual((proj / "han" / "decisions.md").read_text(), decisions)
+        self.assertFalse((proj / "han/archive/2026-01-02-first-round/decisions.md").exists())
+        entry = self.entry("mine")
+        self.assertEqual(entry["cycles"], [{"cycle": 1, "title": "first-round",
+                                            "archived_to": "han/archive/2026-01-02-first-round",
+                                            "started": "2026-01-02", "finished": entry["cycles"][0]["finished"]}])
+        self.assertEqual(entry["cycle"], 2)
+        runs = sorted((proj / "han" / "runs").glob("*/define-scaffold/input.json"))
+        last = json.loads(runs[-1].read_text())
+        self.assertIs(last["existing"], True)
+        self.assertEqual(last["archives"], ["han/archive/2026-01-02-first-round"])
+        self.assertNotIn("existing", json.loads(runs[0].read_text()))
+
+    def test_second_cycle_lists_every_archive(self):
+        proj = Path(self.ok("new", "--name", "mine", "--root", "personal")["path"])
+        self.finish("mine")
+        self.ok("cycle", "--name", "mine", "--title", "one")
+        self.finish("mine", "dropped")
+        with mock.patch.dict(os.environ, {"HAN_TODAY": "2026-02-03"}):
+            out = self.ok("cycle", "--name", "mine", "--title", "two")
+        self.assertEqual(out["archives"], ["han/archive/2026-01-02-one", "han/archive/2026-02-03-two"])
+        self.assertEqual(out["cycle"], 3)
+        self.assertEqual([c["title"] for c in self.entry("mine")["cycles"]], ["one", "two"])
+        last = json.loads(sorted((proj / "han" / "runs").glob("*/define-scaffold/input.json"))[-1].read_text())
+        self.assertEqual(last["archives"], out["archives"])
+
+    def test_cycle_works_in_an_adopted_project(self):
+        proj = self.make_repo()
+        self.adopt(proj)
+        self.finish("old")
+        out = self.ok("cycle", "--name", "old", "--title", "next")
+        self.assertEqual((out["adopted"], out["cycle"]), (True, 2))
+        self.assertTrue((proj / "han/archive/2026-01-02-next/fake.md").is_file())
+        self.assertEqual((proj / "README.md").read_bytes(), self.README)
+
+    def test_refused_while_not_finished(self):
+        self.ok("new", "--name", "mine", "--root", "personal")
+        for phase in ("define", "building", "parked"):
+            self.finish("mine", phase)
+            code, _, err = self.run_han("cycle", "--name", "mine", "--title", "x")
+            self.assertEqual(code, 1, phase)
+            self.assertIn(phase, err)
+        self.assertFalse((Path(self.entry("mine")["path"]) / "han" / "archive").exists())
+
+    def test_bad_slugs_and_existing_archive_are_refused(self):
+        proj = Path(self.ok("new", "--name", "mine", "--root", "personal")["path"])
+        self.finish("mine")
+        for bad in ("Bad", "x_y", "a b", "a/b", "..", "x" * 42, ""):
+            self.assertEqual(self.run_han("cycle", "--name", "mine", "--title", bad)[0], 1, bad)
+        (proj / "han/archive/2026-01-02-taken").mkdir(parents=True)
+        code, _, err = self.run_han("cycle", "--name", "mine", "--title", "taken")
+        self.assertEqual(code, 1)
+        self.assertIn("already exists", err)
+        self.assertTrue((proj / "han" / "fake.md").is_file())
+
+    def test_a_path_escaping_han_is_refused(self):
+        proj = Path(self.ok("new", "--name", "mine", "--root", "personal")["path"])
+        self.finish("mine")
+        outside = self.tmp / "outside.md"
+        outside.write_text("secret")
+        (proj / "han" / "fake.md").unlink()
+        (proj / "han" / "fake.md").symlink_to(outside)
+        code, _, err = self.run_han("cycle", "--name", "mine", "--title", "x")
+        self.assertEqual(code, 1)
+        self.assertEqual(outside.read_text(), "secret")
+        self.assertTrue((proj / "han" / "fake.md").is_symlink())
+
+    def test_scaffold_failure_rolls_the_moves_back(self):
+        proj = Path(self.ok("new", "--name", "mine", "--root", "personal")["path"])
+        (proj / "han" / "fake.md").write_text("precious\n")
+        self.finish("mine")
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "scaffold-fail"}):
+            code, _, err = self.run_han("cycle", "--name", "mine", "--title", "x")
+        self.assertEqual(code, 1)
+        self.assertEqual((proj / "han" / "fake.md").read_text(), "precious\n")
+        self.assertFalse((proj / "han" / "archive").exists())
+        entry = self.entry("mine")
+        self.assertEqual((entry["phase"], entry["cycle"], entry["cycles"]), ("done", 1, []))
+
+
+class CyclesWithBuiltIns(Base):
+    def setUp(self):
+        super().setUp()
+        for name, val in (("BUILTIN_MODULES_DIR", REPO / "modules"), ("TEMPLATES_DIR", REPO / "templates"),
+                          ("DEFAULTS_DIR", REPO / "defaults")):
+            p = mock.patch.object(han, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.init_with_roots()
+
+    def finish(self, name):
+        projects = json.loads((self.home / "projects.json").read_text())
+        for p in projects:
+            if p["name"] == name:
+                p["phase"] = "done"
+        (self.home / "projects.json").write_text(json.dumps(projects))
+
+    def decide(self, name, text):
+        actions = self.tmp / "a.json"
+        actions.write_text(json.dumps({"actions": [{"type": "decision", "text": text}]}))
+        self.ok("define", "update", "--name", name, "--file", str(actions))
+
+    def test_spec_cycle(self):
+        r = self.ok("new", "--name", "s", "--root", "personal")
+        proj = Path(r["path"])
+        fixture = SPEC_FIX / "en"
+        for f in ("brief", "spec", "plan", "tasks"):
+            (proj / "han" / f"{f}.md").write_text((fixture / f"{f}.md").read_text(encoding="utf-8"), encoding="utf-8")
+        self.decide("s", "Use stdlib only")
+        decisions = (proj / "han" / "decisions.md").read_text()
+        old_brief = (proj / "han" / "brief.md").read_text()
+        self.finish("s")
+        out = self.ok("cycle", "--name", "s", "--title", "v1")
+        arc = proj / "han/archive/2026-01-02-v1"
+        self.assertEqual(sorted(p.name for p in arc.iterdir()), ["brief.md", "method.json", "plan.md", "spec.md", "tasks.md"])
+        self.assertEqual((arc / "brief.md").read_text(), old_brief)
+        self.assertEqual((proj / "han" / "decisions.md").read_text(), decisions)
+        self.assertEqual((out["phase"], out["stage"], out["cycle"], out["lane"]), ("define", "idea", 2, "standard"))
+        brief = (proj / "han" / "brief.md").read_text()
+        self.assertIn("## Current state", brief)
+        self.assertIn("- `han/archive/2026-01-02-v1`", brief)
+        self.assertNotIn("han:existing", brief)
+        self.assertEqual(self.ok("define", "report", "--name", "s")["stage"], "idea")
+        self.assertEqual(self.entry("s")["cycle"], 2)
+
+    def test_spec_new_has_no_current_state_but_adopt_has(self):
+        new = Path(self.ok("new", "--name", "n", "--root", "personal")["path"])
+        self.assertNotIn("Current state", (new / "han" / "brief.md").read_text())
+        self.assertNotIn("han:existing", (new / "han" / "brief.md").read_text())
+        old = self.roots / "p" / "old"
+        old.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(old)], check=True)
+        (old / "README.md").write_text("hi\n")
+        r = self.ok("adopt", "--path", str(old), "--name", "old", "--language", "tr", "--docs", "inside")
+        self.assertIn("## Mevcut durum", (old / "han" / "brief.md").read_text())
+        self.assertIn("`han/brief.md`", (old / "CLAUDE.md").read_text())
+        self.assertIn("Han", (old / "CLAUDE.md").read_text())
+        self.assertEqual((old / "README.md").read_text(), "hi\n")
+        self.assertEqual(r["docs"]["all"][-1], "han/method.json")
+
+    def test_quick_cycle(self):
+        r = self.ok("new", "--name", "q", "--root", "personal", "--method", "quick")
+        proj = Path(r["path"])
+        self.assertNotIn("Current state", (proj / "han" / "scope.md").read_text())
+        (proj / "han" / "scope.md").write_text(EndToEndQuick.SCOPE, encoding="utf-8")
+        self.decide("q", "Use stdlib only")
+        old = (proj / "han" / "scope.md").read_text()
+        self.finish("q")
+        out = self.ok("cycle", "--name", "q", "--title", "round-one")
+        self.assertEqual((proj / "han/archive/2026-01-02-round-one/scope.md").read_text(), old)
+        scope = (proj / "han" / "scope.md").read_text()
+        self.assertIn("## Current state", scope)
+        self.assertIn("- `han/archive/2026-01-02-round-one`", scope)
+        self.assertEqual((out["phase"], out["stage"], out["cycle"]), ("define", "draft", 2))
+        rep = self.ok("define", "report", "--name", "q")
+        self.assertEqual(rep["stage"], "draft")
+        self.assertTrue(any("empty" in e or "acceptance" in e for e in rep["gate"]["errors"]))
+        # The Current state section does not disturb the method's own headings.
+        self.assertFalse(any("headings" in e for e in rep["gate"]["errors"]))
+
+    def test_quick_adopt_and_detach(self):
+        old = self.roots / "w" / "legacy"
+        old.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(old)], check=True)
+        r = self.ok("adopt", "--path", str(old), "--name", "legacy", "--method", "quick", "--docs", "inside")
+        self.assertEqual((r["kind"], r["method"]), ("work", "quick"))
+        self.assertIn("## Current state", (old / "han" / "scope.md").read_text())
+        self.ok("detach", "--name", "legacy")
+        self.assertFalse((old / "CLAUDE.md").exists())
+        self.assertTrue((old / "han" / "scope.md").is_file())
+
+
+class OutsideDocs(Base):
+    """Adopted projects keep their documents in a workspace outside the project (the default)."""
+
+    def setUp(self):
+        super().setUp()
+        for name, val in (("BUILTIN_MODULES_DIR", REPO / "modules"), ("TEMPLATES_DIR", REPO / "templates"),
+                          ("DEFAULTS_DIR", REPO / "defaults")):
+            p = mock.patch.object(han, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.init_with_roots()
+        self.ws_dir = self.home / "workspaces"
+
+    def repo(self, name="old", root="p", git=True):
+        proj = self.roots / root / name
+        (proj / "src").mkdir(parents=True)
+        (proj / "README.md").write_text("# Old\n")
+        (proj / "src" / "a.py").write_text("print(1)\n")
+        if git:
+            subprocess.run(["git", "init", "-q", "-b", "main", str(proj)], check=True)
+        return proj
+
+    def tree(self, proj):
+        res = {}
+        for dirpath, dirs, files in os.walk(proj):
+            for f in files:
+                path = Path(dirpath) / f
+                res[str(path.relative_to(proj))] = hashlib.sha256(path.read_bytes()).hexdigest()
+            for d in dirs:
+                res[str((Path(dirpath) / d).relative_to(proj)) + "/"] = ""
+        return res
+
+    def decide(self, name, text="Use stdlib only"):
+        actions = self.tmp / "a.json"
+        actions.write_text(json.dumps({"actions": [{"type": "decision", "text": text}]}))
+        return self.ok("define", "update", "--name", name, "--file", str(actions))
+
+    def set_phase(self, name, phase):
+        projects = json.loads((self.home / "projects.json").read_text())
+        for p in projects:
+            if p["name"] == name:
+                p["phase"] = phase
+        (self.home / "projects.json").write_text(json.dumps(projects))
+
+    def test_outside_is_the_default_and_the_project_stays_byte_identical(self):
+        proj = self.repo()
+        before = self.tree(proj)
+        r = self.ok("adopt", "--path", str(proj), "--name", "old")
+        self.assertEqual(self.tree(proj), before, "the project tree changed, .git included")
+        ws = self.ws_dir / "old"
+        self.assertEqual((r["docs_mode"], r["docs_base"], r["docs_dir"]), ("outside", str(ws), str(ws / "han")))
+        entry = self.entry("old")
+        self.assertEqual((entry["docs"], entry["docs_base"], entry["adopted"], entry["cycle"]), ("outside", str(ws), True, 1))
+        self.assertTrue((ws / "han" / "brief.md").is_file())
+        self.assertIn("## Current state", (ws / "han" / "brief.md").read_text())
+        self.assertTrue((ws / ".git").is_dir())
+        self.assertEqual((ws / ".gitignore").read_text(), "han/runs/\n")
+        self.assertFalse((proj / "han").exists())
+        self.assertFalse((proj / "CLAUDE.md").exists())
+        runs = list((ws / "han" / "runs").glob("*/define-scaffold/input.json"))
+        inp = json.loads(runs[0].read_text())
+        self.assertEqual((inp["project"], inp["docs_base"], inp["existing"]), (str(proj), str(ws), True))
+
+    def test_spec_end_to_end_outside(self):
+        proj = self.repo()
+        before = self.tree(proj)
+        self.ok("adopt", "--path", str(proj), "--name", "old")
+        ws = self.ws_dir / "old"
+        for f in ("brief", "spec", "plan", "tasks"):
+            text = (SPEC_FIX / "en" / f"{f}.md").read_text(encoding="utf-8").replace("Status: approved", "Status: draft")
+            (ws / "han" / f"{f}.md").write_text(text, encoding="utf-8")
+        self.assertEqual(self.ok("define", "report", "--name", "old")["stage"], "idea")
+        r = self.ok("phase", "--name", "old", "--to", "define:brief-approved", "--approved")
+        self.assertEqual(r["stage"], "brief-approved")
+        self.assertIn("Status: approved", (ws / "han" / "brief.md").read_text())
+        self.ok("phase", "--name", "old", "--to", "define:spec-approved", "--approved")
+        self.ok("phase", "--name", "old", "--to", "building")
+        actions = self.tmp / "a.json"
+        rep = self.ok("define", "report", "--name", "old")
+        ids = [t["id"] for t in rep["tasks"]]
+        actions.write_text(json.dumps({"actions": [{"type": "task_done", "id": i} for i in ids] +
+                                                   [{"type": "decision", "text": "Use stdlib only"}]}))
+        self.assertTrue(self.ok("define", "update", "--name", "old", "--file", str(actions))["ok"])
+        self.assertIn("## ", (ws / "han" / "decisions.md").read_text())
+        self.assertIn("Use stdlib only", (ws / "han" / "decisions.md").read_text())
+        self.assertEqual(self.ok("phase", "--name", "old", "--to", "done")["phase"], "done")
+        self.assertEqual(self.tree(proj), before)
+
+        out = self.ok("cycle", "--name", "old", "--title", "first")
+        self.assertEqual((out["cycle"], out["stage"], out["archived_to"]), (2, "idea", "han/archive/2026-01-02-first"))
+        self.assertTrue((ws / "han/archive/2026-01-02-first/brief.md").is_file())
+        self.assertIn("Use stdlib only", (ws / "han" / "decisions.md").read_text())
+        self.assertIn("- `han/archive/2026-01-02-first`", (ws / "han" / "brief.md").read_text())
+        self.assertFalse((proj / "han").exists())
+        self.assertEqual(self.tree(proj), before)
+        w = self.ok("where", "--cwd", str(proj / "src"))
+        self.assertEqual((w["name"], w["docs_base"], w["docs_dir"], w["cycle"]), ("old", str(ws), str(ws / "han"), 2))
+        self.assertIsNone(self.ok("where", "--cwd", str(ws)))
+
+    def test_quick_end_to_end_outside(self):
+        proj = self.repo()
+        before = self.tree(proj)
+        self.ok("adopt", "--path", str(proj), "--name", "old", "--method", "quick")
+        ws = self.ws_dir / "old"
+        (ws / "han" / "scope.md").write_text(EndToEndQuick.SCOPE, encoding="utf-8")
+        self.assertEqual(self.ok("phase", "--name", "old", "--to", "define:approved", "--approved")["stage"], "approved")
+        self.ok("phase", "--name", "old", "--to", "building")
+        self.decide("old")
+        actions = self.tmp / "b.json"
+        actions.write_text(json.dumps({"actions": [{"type": "task_done", "id": "T1"}, {"type": "task_done", "id": "T2"}]}))
+        self.ok("define", "update", "--name", "old", "--file", str(actions))
+        self.assertIn("Use stdlib only", (ws / "han" / "decisions.md").read_text())
+        self.assertNotIn("Use stdlib only", (ws / "han" / "scope.md").read_text())
+        self.ok("phase", "--name", "old", "--to", "done")
+        out = self.ok("cycle", "--name", "old", "--title", "r1")
+        self.assertEqual((out["cycle"], out["stage"]), (2, "draft"))
+        self.assertTrue((ws / "han/archive/2026-01-02-r1/scope.md").is_file())
+        self.assertIn("Use stdlib only", (ws / "han" / "decisions.md").read_text())
+        self.assertIn("## Current state", (ws / "han" / "scope.md").read_text())
+        self.assertEqual(self.tree(proj), before)
+
+    def test_inside_mode_still_works(self):
+        proj = self.repo()
+        r = self.ok("adopt", "--path", str(proj), "--name", "old", "--docs", "inside")
+        self.assertEqual((r["docs_mode"], r["docs_dir"]), ("inside", str(proj / "han")))
+        self.assertTrue((proj / "han" / "brief.md").is_file())
+        self.assertIn("han:start", (proj / "CLAUDE.md").read_text())
+        self.assertFalse((self.ws_dir / "old").exists())
+
+    def test_git_init_applies_to_the_project_only_when_asked(self):
+        proj = self.repo(git=False)
+        err = self.run_han("adopt", "--path", str(proj), "--name", "old")
+        self.assertEqual(err[0], 2)
+        self.assertFalse((proj / ".git").exists())
+        self.assertFalse((self.ws_dir / "old").exists())
+        self.ok("adopt", "--path", str(proj), "--name", "old", "--git-init")
+        self.assertTrue((proj / ".git").is_dir())
+        self.assertFalse((proj / "han").exists())
+
+    def test_workspace_must_not_exist_non_empty_and_rollback_removes_it(self):
+        proj = self.repo()
+        (self.ws_dir / "old").mkdir(parents=True)
+        (self.ws_dir / "old" / "x").write_text("keep")
+        code, _, err = self.run_han("adopt", "--path", str(proj), "--name", "old")
+        self.assertEqual(code, 1)
+        self.assertIn("not empty", err)
+        self.assertEqual((self.ws_dir / "old" / "x").read_text(), "keep")
+        (self.ws_dir / "old" / "x").unlink()
+        before = self.tree(proj)
+        with mock.patch.object(han, "detect_platforms", side_effect=han.Fail("boom")):
+            self.assertEqual(self.run_han("adopt", "--path", str(proj), "--name", "old")[0], 1)
+        self.assertEqual(self.tree(proj), before)
+        self.assertEqual(list((self.ws_dir / "old").iterdir()), [])
+        shutil.rmtree(self.ws_dir)
+        with mock.patch.object(han, "detect_platforms", side_effect=han.Fail("boom")):
+            self.assertEqual(self.run_han("adopt", "--path", str(proj), "--name", "old")[0], 1)
+        self.assertFalse((self.ws_dir / "old").exists())
+        self.assertEqual(self.ok("list"), [])
+
+    def test_workspaces_dir_setting(self):
+        other = self.tmp / "elsewhere-ws"
+        self.ok("config", "set", "workspaces_dir", str(other))
+        proj = self.repo()
+        self.ok("adopt", "--path", str(proj), "--name", "old", "--method", "quick")
+        self.assertTrue((other / "old" / "han" / "scope.md").is_file())
+        self.assertEqual(self.run_han("config", "set", "workspaces_dir", "relative/path")[0], 1)
+
+    def test_workspace_may_not_overlap_the_project(self):
+        proj = self.repo()
+        code, _, err = self.run_han("config", "set", "workspaces_dir", str(proj / "ws"))
+        self.assertEqual(code, 1)
+        self.assertIn("overlaps", err)
+        self.assertNotIn("workspaces_dir", self.ok("config", "get"))
+
+    def test_detach_keeps_the_workspace_and_says_where(self):
+        proj = self.repo()
+        before = self.tree(proj)
+        self.ok("adopt", "--path", str(proj), "--name", "old")
+        r = self.ok("detach", "--name", "old")
+        self.assertEqual(r["docs_base"], str(self.ws_dir / "old"))
+        self.assertIn(str(self.ws_dir / "old"), r["message"])
+        self.assertTrue((self.ws_dir / "old" / "han" / "brief.md").is_file())
+        self.assertEqual(self.tree(proj), before)
+        self.assertEqual(self.ok("list"), [])
+
+    def test_new_is_unchanged_and_inside(self):
+        r = self.ok("new", "--name", "mine", "--root", "personal")
+        proj = Path(r["path"])
+        self.assertEqual((r["docs_mode"], r["docs_base"], r["docs_dir"]), ("inside", str(proj), str(proj / "han")))
+        self.assertTrue((proj / "han" / "brief.md").is_file())
+        self.assertFalse((self.ws_dir).exists())
+        w = self.ok("where", "--cwd", str(proj))
+        self.assertEqual((w["docs_base"], w["docs_dir"]), (str(proj), str(proj / "han")))
+
+    def test_old_entries_without_docs_read_as_inside(self):
+        proj = Path(self.ok("new", "--name", "mine", "--root", "personal")["path"])
+        projects = json.loads((self.home / "projects.json").read_text())
+        for p in projects:
+            for k in ("docs", "docs_base", "cycle", "cycles"):
+                p.pop(k, None)
+        (self.home / "projects.json").write_text(json.dumps(projects))
+        w = self.ok("where", "--cwd", str(proj))
+        self.assertEqual((w["docs"], w["docs_base"], w["cycle"]), ("inside", str(proj), 1))
+        self.assertEqual(self.ok("define", "report", "--name", "mine")["stage"], "idea")
+        self.decide("mine")
+        self.assertIn("Use stdlib only", (proj / "han" / "decisions.md").read_text())
+
+    def test_context_names_the_workspace(self):
+        proj = self.repo()
+        self.ok("adopt", "--path", str(proj), "--name", "old")
+        code, o, _ = self.run_han("context", "--cwd", str(proj))
+        self.assertIn(str(self.ws_dir / "old"), o)
+
+
+class LegacyMethodRequests(Base):
+    """A method that ignores `docs_base` (written before 0.5) keeps working for projects with documents inside."""
+
+    def test_old_method_works_inside_and_without_docs_base_in_the_request(self):
+        self.use_fake_method()
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "legacy"}):
+            r = self.ok("new", "--name", "mine", "--root", "personal")
+            proj = Path(r["path"])
+            self.assertTrue((proj / "han" / "fake.md").is_file())
+            self.assertEqual(self.ok("define", "report", "--name", "mine")["stage"], "draft")
+            inp = json.loads(sorted((proj / "han" / "runs").glob("*/define-scaffold/input.json"))[0].read_text())
+            self.assertEqual(inp["docs_base"], str(proj))
+
+    def test_a_request_without_docs_base_is_valid_for_the_methods(self):
+        base = {"contract": "define-report-request/v1", "project": "/tmp/p"}
+        self.assertEqual(han.validate_define_contract("define-report-request/v1", base), [])
+        self.assertTrue(han.validate_define_contract("define-report-request/v1", {**base, "docs_base": "rel"}))
+        self.assertEqual(han.validate_define_contract("define-report-request/v1", {**base, "docs_base": "/tmp/w"}), [])
+
+    def test_builtin_methods_default_docs_base_to_the_project(self):
+        for name, extra in (("spec", {}), ("quick", {})):
+            mod = REPO / "modules" / name / "tools" / "method.py"
+            proj = self.tmp / name
+            proj.mkdir()
+            inp, out = self.tmp / f"{name}-in.json", self.tmp / f"{name}-out.json"
+            inp.write_text(json.dumps({"contract": "define-scaffold/v1", "project": str(proj), "name": "d", "language": "en",
+                                       "lane": "standard", "kind": "personal"}))
+            r = subprocess.run([sys.executable, str(mod), "scaffold", "--project", str(proj), "--input", str(inp),
+                                "--output", str(out)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue((proj / "han").is_dir())
+
+
+def tree_hash(proj):
+    res = {}
+    for dirpath, dirs, files in os.walk(proj):
+        for f in files:
+            path = Path(dirpath) / f
+            res[str(path.relative_to(proj))] = hashlib.sha256(path.read_bytes()).hexdigest() if not path.is_symlink() else "link"
+        for d in dirs:
+            res[str((Path(dirpath) / d).relative_to(proj)) + "/"] = ""
+    return res
+
+
+class ReviewFixes05(AdoptBase):
+    """Findings of the independent review of Han 0.5."""
+
+    def setUp(self):
+        super().setUp()
+        self.ws_dir = self.home / "workspaces"
+
+    def outside(self, path, *extra, name="old"):
+        return self.ok("adopt", "--path", str(path), "--name", name, "--docs", "outside", *extra)
+
+    def finish(self, name, phase="done"):
+        projects = json.loads((self.home / "projects.json").read_text())
+        for p in projects:
+            if p["name"] == name:
+                p["phase"] = phase
+        (self.home / "projects.json").write_text(json.dumps(projects))
+
+    # B1
+    def test_b1_method_without_docs_base_flag_is_refused_outside(self):
+        self.use_fake_method("legacy", docs_base=False)
+        proj = self.make_repo()
+        before = tree_hash(proj)
+        code, _, err = self.run_han("adopt", "--path", str(proj), "--name", "old", "--docs", "outside")
+        self.assertEqual(code, 1)
+        self.assertIn("docs_base", err)
+        self.assertEqual(tree_hash(proj), before)
+        self.assertFalse((self.ws_dir / "old").exists())
+        self.adopt(proj)  # inside still works for it
+        self.assertTrue((proj / "han").is_dir())
+
+    def test_b1_cycle_refuses_a_method_without_the_flag_for_outside_projects(self):
+        self.use_fake_method("legacy", docs_base=False)
+        self.make_project("demo", phase="done", method="legacy", docs="outside", docs_base=str(self.tmp / "ws-demo"))
+        (self.tmp / "ws-demo").mkdir()
+        code, _, err = self.run_han("cycle", "--name", "demo", "--title", "x")
+        self.assertEqual(code, 1)
+        self.assertIn("docs_base", err)
+
+    def test_b1_a_method_that_leaks_into_the_project_is_caught_and_only_new_entries_removed(self):
+        proj = self.make_repo()
+        before = tree_hash(proj)
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "legacy"}):
+            code, _, err = self.run_han("adopt", "--path", str(proj), "--name", "old", "--docs", "outside")
+        self.assertEqual(code, 1)
+        self.assertIn("wrote into the project", err)
+        self.assertEqual(tree_hash(proj), before)
+        self.assertFalse((self.ws_dir / "old").exists())
+        self.assertEqual(self.ok("list"), [])
+
+    def test_b1_cycle_leak_is_caught_and_rolled_back(self):
+        proj = self.make_repo()
+        self.outside(proj)
+        ws = self.ws_dir / "old"
+        (ws / "han" / "fake.md").write_text("precious\n")
+        self.finish("old")
+        before = tree_hash(proj)
+        with mock.patch.dict(os.environ, {"FAKE_MODE": "legacy"}):
+            code, _, err = self.run_han("cycle", "--name", "old", "--title", "x")
+        self.assertEqual(code, 1)
+        self.assertIn("wrote into the project", err)
+        self.assertEqual(tree_hash(proj), before)
+        self.assertEqual((ws / "han" / "fake.md").read_text(), "precious\n")
+        self.assertFalse((ws / "han" / "archive").exists())
+        self.assertEqual(self.entry("old")["cycle"], 1)
+
+    def test_b1_manifest_flag_must_be_a_boolean(self):
+        self.assertTrue(han.validate_slot_entry({**fake_define_manifest()["slots"][0], "docs_base": "yes"}))
+        self.assertEqual(han.validate_slot_entry(fake_define_manifest()["slots"][0]), [])
+
+    # B2
+    def test_b2_git_init_over_a_broken_git_is_refused_and_the_git_survives(self):
+        proj = self.make_repo(git=False)
+        (proj / ".git").mkdir()
+        (proj / ".git" / "precious").write_text("x")
+        for docs in ("outside", "inside"):
+            code, _, err = self.run_han("adopt", "--path", str(proj), "--name", "old", "--git-init", "--docs", docs)
+            self.assertEqual(code, 2)
+            self.assertIn("repair it yourself", err)
+            self.assertEqual((proj / ".git" / "precious").read_text(), "x")
+        gitfile = self.make_repo(self.roots / "p" / "gf", git=False)
+        (gitfile / ".git").write_text("gitdir: /nowhere\n")
+        code, _, err = self.run_han("adopt", "--path", str(gitfile), "--name", "gf", "--git-init")
+        self.assertEqual(code, 2)
+        self.assertEqual((gitfile / ".git").read_text(), "gitdir: /nowhere\n")
+
+    # B3
+    def test_b3_report_and_guide_name_the_documents_folder(self):
+        proj = self.make_repo()
+        self.outside(proj)
+        ws = self.ws_dir / "old"
+        rep = self.ok("define", "report", "--name", "old")
+        self.assertEqual((rep["docs_dir"], rep["docs_base"]), (str(ws / "han"), str(ws)))
+        guide = self.ok("define", "guide", "--name", "old")
+        self.assertEqual(guide["docs_dir"], str(ws / "han"))
+        inside = self.make_repo(self.roots / "p" / "in")
+        self.adopt(inside, name="in")
+        self.assertEqual(self.ok("define", "report", "--name", "in")["docs_dir"], str(inside / "han"))
+
+    # S1
+    def test_s1_interrupts_roll_back(self):
+        for exc in (KeyboardInterrupt, SystemExit):
+            for docs in ("outside", "inside"):
+                with self.subTest(exc=exc.__name__, docs=docs):
+                    proj = self.make_repo(self.roots / "p" / f"{exc.__name__}-{docs}")
+                    before = tree_hash(proj)
+                    with mock.patch.object(han, "detect_platforms", side_effect=exc()):
+                        with self.assertRaises(exc):
+                            self.run_han("adopt", "--path", str(proj), "--name", "x", "--docs", docs)
+                    self.assertEqual(tree_hash(proj), before)
+                    self.assertFalse((self.ws_dir / "x").exists())
+                    self.assertEqual(self.ok("list"), [])
+
+    def test_s1_interrupt_during_cycle_restores_the_moves(self):
+        proj = self.make_repo()
+        self.outside(proj)
+        ws = self.ws_dir / "old"
+        (ws / "han" / "fake.md").write_text("precious\n")
+        self.finish("old")
+        real = han.define_report
+        calls = []
+
+        def flaky(*a, **k):
+            calls.append(1)
+            if len(calls) > 1:
+                raise KeyboardInterrupt()
+            return real(*a, **k)
+        with mock.patch.object(han, "define_report", flaky):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_han("cycle", "--name", "old", "--title", "x")
+        self.assertEqual((ws / "han" / "fake.md").read_text(), "precious\n")
+        self.assertFalse((ws / "han" / "archive").exists())
+
+    # S2
+    def test_s2_marker_lookalikes_are_refused(self):
+        cases = [(".gitignore", b"build/\n# han:startup\n"),
+                 ("CLAUDE.md", b"We use <!-- han:start --> markers in docs.\n"),
+                 ("CLAUDE.md", b"<!-- han:start -->\nx\n<!-- han:end -->\n\n<!-- han:start -->\ny\n<!-- han:end -->\n"),
+                 ("CLAUDE.md", b"<!-- han:end -->\n<!-- han:start -->\n")]
+        for i, (fname, content) in enumerate(cases):
+            with self.subTest(i=i):
+                proj = self.make_repo(self.roots / "p" / f"m{i}", claude=False, ignore=False)
+                (proj / fname).write_bytes(content)
+                before = tree_hash(proj)
+                code, _, err = self.run_han("adopt", "--path", str(proj), "--name", f"m{i}", "--docs", "inside")
+                self.assertEqual(code, 1, err)
+                self.assertEqual(tree_hash(proj), before)
+
+    # S3
+    def test_s3_symlinked_files_are_refused(self):
+        proj = self.make_repo(claude=False, ignore=False)
+        target = self.tmp / "elsewhere.md"
+        target.write_bytes(b"outside\n")
+        (proj / "CLAUDE.md").symlink_to(target)
+        code, _, err = self.run_han("adopt", "--path", str(proj), "--name", "old", "--docs", "inside")
+        self.assertEqual(code, 1)
+        self.assertIn("symbolic link", err)
+        self.assertEqual(target.read_bytes(), b"outside\n")
+        self.assertFalse((proj / "han").exists())
+
+    # S4
+    def test_s4_containment_ignores_case_where_the_filesystem_does(self):
+        with mock.patch.object(han.sys, "platform", "darwin"):
+            self.assertTrue(han.within(self.tmp / "ProJ" / "Sub", self.tmp / "proj"))
+            self.assertTrue(han.within(self.tmp / "PROJ", self.tmp / "proj"))
+            self.assertFalse(han.within(self.tmp / "proj2", self.tmp / "proj"))
+        with mock.patch.object(han.sys, "platform", "linux"):
+            self.assertFalse(han.within(self.tmp / "PROJ", self.tmp / "proj"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs a case-insensitive filesystem")
+    def test_s4_duplicate_adopt_with_another_case_is_refused(self):
+        proj = self.make_repo(self.roots / "p" / "CaseProj")
+        self.adopt(proj, name="one")
+        twin = self.roots / "p" / "caseproj"
+        if not twin.exists():
+            self.skipTest("case-sensitive filesystem")
+        err = self.adopt_fails(twin, name="two")
+        self.assertIn("registered project", err)
+        self.assertEqual(self.ok("where", "--cwd", str(twin))["name"], "one")
+
+    # S5
+    def test_s5_hans_own_folders_cannot_be_adopted_or_overlapped(self):
+        proj = self.make_repo()
+        self.outside(proj)
+        ws = self.ws_dir / "old"
+        for folder in (ws, ws / "han", self.ws_dir, self.home):
+            err = self.adopt_fails(folder, "--kind", "personal", name="other", code=1)
+            self.assertTrue("overlaps" in err or "inside" in err or "registered" in err, err)
+        code, _, err = self.run_han("config", "set", "workspaces_dir", str(self.roots / "p"))
+        self.assertEqual(code, 1)
+        code, _, err = self.run_han("config", "set", "workspaces_dir", str(self.tmp))
+        self.assertEqual(code, 1)
+        self.assertIn("overlaps", err)
+
+    def test_s5_symlinked_workspace_is_refused(self):
+        proj = self.make_repo()
+        real = self.tmp / "realws"
+        real.mkdir()
+        self.ws_dir.mkdir(parents=True)
+        (self.ws_dir / "old").symlink_to(real)
+        code, _, err = self.run_han("adopt", "--path", str(proj), "--name", "old")
+        self.assertEqual(code, 1)
+        self.assertIn("symbolic link", err)
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_s5_workspace_inside_another_projects_folder_is_refused(self):
+        proj = self.make_repo()
+        other = self.make_repo(self.roots / "p" / "other")
+        self.ok("config", "set", "workspaces_dir", str(self.tmp / "wsx"))
+        self.adopt(other, name="other")
+        self.ok("config", "set", "workspaces_dir", str(self.tmp / "wsy"))
+        projects = json.loads((self.home / "projects.json").read_text())
+        cfg = json.loads((self.home / "config.json").read_text())
+        cfg["workspaces_dir"] = str(other / "inner")
+        (self.home / "config.json").write_text(json.dumps(cfg))
+        code, _, err = self.run_han("adopt", "--path", str(proj), "--name", "old", "--docs", "outside")
+        self.assertEqual(code, 1)
+        self.assertIn("overlaps", err)
+        self.assertFalse((other / "inner").exists())
+
+    # S7
+    def test_s7_decisions_log_continues_for_a_method_whose_decisions_are_its_how_document(self):
+        self.use_fake_method("hows", decisions_is_how=True) if False else None
+        with mock.patch.object(han, "BUILTIN_MODULES_DIR", REPO / "modules"), \
+                mock.patch.object(han, "TEMPLATES_DIR", REPO / "templates"):
+            proj = self.make_repo()
+            self.outside(proj, "--method", "quick")
+            ws = self.ws_dir / "old"
+            # a project from before 0.5: the decisions are lines in the document's Notes, no decisions log yet
+            scope = EndToEndQuick.SCOPE.replace("## Notes\n", "## Notes\n- 2025-12-01: Keep it small\n  Because reasons.\n")
+            (ws / "han" / "scope.md").write_text(scope, encoding="utf-8")
+            (ws / "han" / "decisions.md").unlink(missing_ok=True)
+            self.finish("old")
+            self.ok("cycle", "--name", "old", "--title", "one")
+            text = (ws / "han" / "decisions.md").read_text()
+            self.assertIn("## 2025-12-01 - Keep it small\nBecause reasons.", text)
+            self.assertTrue((ws / "han/archive/2026-01-02-one/scope.md").is_file())
+            actions = self.tmp / "a.json"
+            actions.write_text(json.dumps({"actions": [{"type": "decision", "text": "Second cycle choice"}]}))
+            self.ok("define", "update", "--name", "old", "--file", str(actions))
+            self.assertIn("Second cycle choice", (ws / "han" / "decisions.md").read_text())
+            self.assertNotIn("Second cycle choice", (ws / "han" / "scope.md").read_text())
+            self.finish("old")
+            with mock.patch.dict(os.environ, {"HAN_TODAY": "2026-03-01"}):
+                self.ok("cycle", "--name", "old", "--title", "two")
+            final = (ws / "han" / "decisions.md").read_text()
+            self.assertIn("Keep it small", final)
+            self.assertIn("Second cycle choice", final)
+            self.assertFalse((ws / "han/archive/2026-03-01-two/decisions.md").exists())
+
+    # S8
+    def test_s8_workspace_commits_after_adopt_and_cycle_without_attribution(self):
+        self.ok("config", "set", "policies.personal.git_email", "me@example.com")
+        proj = self.make_repo()
+        self.outside(proj)
+        ws = self.ws_dir / "old"
+        log = subprocess.run(["git", "-C", str(ws), "log", "--format=%ae|%B"], capture_output=True, text=True).stdout
+        self.assertIn("me@example.com|Han: adopt old", log)
+        self.assertNotIn("Claude", log)
+        self.assertNotIn("Co-Authored", log)
+        files = subprocess.run(["git", "-C", str(ws), "ls-files"], capture_output=True, text=True).stdout.split()
+        self.assertIn("han/fake.md", files)
+        self.assertNotIn("han/runs", " ".join(files))
+        self.finish("old")
+        self.ok("cycle", "--name", "old", "--title", "one")
+        files = subprocess.run(["git", "-C", str(ws), "ls-files"], capture_output=True, text=True).stdout.split()
+        self.assertIn("han/archive/2026-01-02-one/fake.md", files)
+        count = subprocess.run(["git", "-C", str(ws), "rev-list", "--count", "HEAD"], capture_output=True, text=True).stdout.strip()
+        self.assertEqual(count, "2")
+        status = subprocess.run(["git", "-C", str(ws), "status", "--porcelain"], capture_output=True, text=True).stdout
+        self.assertEqual(status.strip(), "")
+
+    # N1
+    def test_n1_a_file_changed_during_adopt_is_not_overwritten(self):
+        proj = self.make_repo()
+        real = han.put_block
+
+        def racing(text, markers, body, label="file"):
+            if label == ".gitignore":
+                (proj / "CLAUDE.md").write_bytes(b"edited meanwhile\n")
+            return real(text, markers, body, label)
+        with mock.patch.object(han, "put_block", racing):
+            err = self.adopt_fails(proj)
+        self.assertIn("changed while", err)
+        self.assertEqual((proj / "CLAUDE.md").read_bytes(), b"edited meanwhile\n")
+        self.assertEqual((proj / ".gitignore").read_bytes(), self.IGNORE)
+        self.assertFalse((proj / "han").exists())
+
+    # N2
+    def test_n2_files_without_a_trailing_newline_come_back_byte_exact(self):
+        for i, body in enumerate((b"no newline at end", b"ends with blank\n\n", b"one\n")):
+            with self.subTest(body=body):
+                proj = self.make_repo(self.roots / "p" / f"n{i}", claude=False, ignore=False)
+                (proj / "CLAUDE.md").write_bytes(body)
+                (proj / ".gitignore").write_bytes(body)
+                self.adopt(proj, name=f"n{i}")
+                self.ok("detach", "--name", f"n{i}")
+                self.assertEqual((proj / "CLAUDE.md").read_bytes(), body)
+                self.assertEqual((proj / ".gitignore").read_bytes(), body)
+
+    # N3
+    def test_n3_detach_validates_both_files_before_editing_either(self):
+        proj = self.make_repo()
+        self.adopt(proj)
+        with open(proj / ".gitignore", "ab") as f:
+            f.write(b"# han:start\n")
+        claude = (proj / "CLAUDE.md").read_bytes()
+        code, _, err = self.run_han("detach", "--name", "old")
+        self.assertEqual(code, 1)
+        self.assertEqual((proj / "CLAUDE.md").read_bytes(), claude)
+        self.assertEqual([p["name"] for p in self.ok("list")], ["old"])
+
+    # N5
+    def test_n5_outside_entry_without_docs_base_fails_loudly(self):
+        proj = self.make_project("demo", docs="outside")
+        code, _, err = self.run_han("define", "report", "--name", "demo")
+        self.assertEqual(code, 2)
+        self.assertIn("docs_base", err)
+        self.assertFalse((proj / "han").exists())
+
+    # N8
+    def test_n8_a_failing_save_rolls_the_cycle_back(self):
+        proj = self.make_repo()
+        self.outside(proj)
+        ws = self.ws_dir / "old"
+        (ws / "han" / "fake.md").write_text("precious\n")
+        self.finish("old")
+        with mock.patch.object(han, "save_project", side_effect=han.Fail("disk full")):
+            self.assertEqual(self.run_han("cycle", "--name", "old", "--title", "x")[0], 1)
+        self.assertEqual((ws / "han" / "fake.md").read_text(), "precious\n")
+        self.assertFalse((ws / "han" / "archive").exists())
+
+    # S6 / N6 / N7 / S8 (inside) / B3: skill and guide texts
+    def test_skill_and_guide_texts(self):
+        build = (REPO / "skills" / "build" / "SKILL.md").read_text()
+        header = build.split("---")[1]
+        self.assertNotIn("Bash(git *)", header)
+        self.assertNotIn("git push", header)
+        self.assertNotIn("git config", header)
+        for sub in ("status", "add", "commit", "switch", "branch", "rev-parse", "symbolic-ref", "log", "diff", "show"):
+            self.assertIn(f"Bash(git {sub} *)", header)
+            self.assertIn(f"Bash(git -C * {sub} *)", header)
+        self.assertIn("Never push", build)
+        self.assertIn("han/archive/", build)
+        self.assertIn("develop", build)
+        self.assertIn("han-<project name>-c<cycle>", build)
+        idea = (REPO / "skills" / "idea" / "SKILL.md").read_text()
+        self.assertIn("Bash(git rev-parse *)", idea.split("---")[1])
+        self.assertNotIn('git -C "$PWD"', idea)
+        rule = "relative to `docs_dir`"
+        for f in ("skills/spec/SKILL.md", "skills/build/SKILL.md", "skills/idea/SKILL.md", "modules/spec/guides/idea.md",
+                  "modules/spec/guides/define.md", "modules/spec/guides/build.md", "modules/quick/guides/idea.md"):
+            self.assertIn(rule, (REPO / f).read_text(), f)
+
+
+class ScaffoldContractFields(Base):
+    def test_optional_fields_are_validated(self):
+        base = {"contract": "define-scaffold/v1", "project": "/tmp/p", "name": "p", "language": "en", "lane": "x", "kind": "work"}
+        self.assertEqual(han.validate_define_contract("define-scaffold/v1", base), [])
+        self.assertEqual(han.validate_define_contract("define-scaffold/v1", {**base, "existing": True, "archives": ["han/archive/a"]}), [])
+        self.assertTrue(han.validate_define_contract("define-scaffold/v1", {**base, "existing": "yes"}))
+        self.assertTrue(han.validate_define_contract("define-scaffold/v1", {**base, "archives": ["../x"]}))
+        self.assertTrue(han.validate_define_contract("define-scaffold/v1", {**base, "archives": "han/a"}))
 
 
 FAKE_MODULE_PY = """\

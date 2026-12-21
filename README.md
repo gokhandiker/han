@@ -2,7 +2,7 @@
 
 *Han* is the Turkish word for a caravanserai: a roadside inn where travellers, traders and craftsmen worked under one roof. Han is a Claude Code plugin that gives you one steady workspace for building AI tools and plugins: an idea is defined, approved, built in waves by parallel agents and independently reviewed.
 
-Han 0.4 is a small **core** plus **methods** and **modules**:
+Han 0.5 is a small **core** plus **methods** and **modules**:
 - The **core** owns the registry of projects and roots, the phases (`define` → `building` → `done`, plus `parked` and `dropped`), the gates, the build flow, the policies and the session hook. It knows no document format.
 - A **method** decides how a project is *defined*: the interview, the documents, the human approvals. Two methods ship built in: `spec` (the default: brief, spec, plan and tasks, or brief and tasks in its fast lane) and `quick` (one scope file with a goal, acceptance items and tasks). You can add your own method as a module.
 - **Modules** fill other slots of the flow, such as compiling and verifying on a platform.
@@ -34,6 +34,32 @@ For a local checkout, use the folder path instead of `gokhandiker/han`. Requires
 - **Gates.** Before every approval Han does a dry run (`check --to …`): the method lists what is wrong; when only the user's approval is missing, Han asks you, and only your explicit yes lets it run `phase … --approved`. The method writes the approved status itself.
 - **Build** reads the method's report: open tasks run in waves (independent tasks as parallel `han:builder` agents; tasks that touch the same files are never in one wave), then the project's tests, then build modules, then one read-only `han:reviewer` that checks every acceptance item, one round of fixes, the documents are updated through the method and the work is committed under the project's policy. When every task is done and you confirm, the project is `done`.
 
+## Use Han on an existing project
+
+Han can adopt a folder where it is, instead of creating an empty one. By default the Han documents are kept **outside** the project, in a workspace of their own, so the repo stays untouched.
+
+```
+/han:idea            (inside a git work tree that is not a Han project: choose "Adopt this folder")
+han.py adopt --path <dir> --name <name> [--root ID | --kind personal|work] [--method M] [--lane L] [--language en|tr] [--git-init]
+```
+
+- The folder must be a git work tree (`--git-init` runs `git init` and changes nothing else), must not be `/`, your home folder, a configured root or a registered project (or inside or around one), and must not have a `han/` folder yet.
+- The kind comes from the root that contains the folder, else from `--kind`. Method policies apply as for new projects.
+- **Outside (default).** The documents live in `<workspaces_dir>/<name>/han/` (default `~/.han/workspaces/<name>/`, a git repo of its own; set the folder with `han.py config set workspaces_dir <abs path>`). Han writes nothing into the project: no `han/`, no `CLAUDE.md` or `.gitignore` change, and git only when you pass `--git-init`. `/han:build` commits the code in the project and the document changes in the workspace, separately; neither is pushed. The workspace must not exist non-empty; a failed adopt removes it.
+- **Inside (`--docs inside`).** What Han touches: a new `han/` folder (the method's documents, with a "Current state" section the idea guide fills from the README, layout, build and test setup and earlier cycles), a marked block in `CLAUDE.md` (`<!-- han:start -->` … `<!-- han:end -->`; the file is created when missing, an existing block is replaced), and a marked block in `.gitignore` that ignores `han/runs/`. `README.md` is never written. `user.email` is never set; if the policy's `git_email` differs from the repository's effective one, `adopt` prints a warning. On any failure Han rolls back and restores both files byte for byte.
+- `/han:build` in an adopted project works on a branch `han/<project>-c<cycle>` when you are on the repo's default branch, and never pushes.
+- `han.py detach --name <name>` unregisters the project. For an inside project it also removes the two blocks (`CLAUDE.md` is deleted only if Han created it and nothing else is in it). The documents stay where they are (`han/` or the workspace, whose path is printed). To adopt the same folder again later, move or remove those documents first (`adopt` refuses a non-empty workspace or an existing `han/`).
+
+### Work cycles
+
+`done` is final for a cycle, not for the project. In a `done` or `dropped` project (adopted or not), start the next cycle with `/han:idea` ("start a new cycle") or:
+
+```
+han.py cycle --name <name> --title <slug>
+```
+
+The current method documents move to `han/archive/<date>-<slug>/` (in the workspace for outside projects), the method scaffolds a fresh set (aware of the archives), the phase is `define` again and the cycle counter goes up; `han list` shows `cycle` and a `cycles` history. The decisions file, `han/runs/` and earlier archives stay where they are. If the new scaffold fails, the moves are rolled back.
+
 ## Methods
 
 | Method | Lanes | Documents | Use for |
@@ -47,11 +73,11 @@ Choose at creation: `/han:idea` lists the methods and recommends the default (`d
 
 | Command | Purpose |
 |---|---|
-| `/han:idea [idea]` | Choose method and lane, create the project, follow the method's idea guide to the first approval |
+| `/han:idea [idea]` | Choose method and lane, create the project (or adopt this folder, or start a new cycle), follow the method's idea guide to the first approval |
 | `/han:spec [project]` | Follow the method's define guide (for `spec`: spec, plan, tasks and their approval) |
 | `/han:build [project] [T-ids]` | Build open tasks in waves, test, review, commit |
-| `/han:status` | All projects, phases, stages and next steps |
-| `/han:config` | Language, default method, roots, policies, built-in modules |
+| `/han:status` | All projects, phases, stages, cycles and next steps |
+| `/han:config` | Language, default method, roots, policies, built-in modules, detaching a project |
 | `/han:plugins [list\|add\|remove]` | Register other plugins Han may propose |
 | `/han:modules [list\|add\|remove\|check\|disable\|enable]` | Register modules, switch built-ins off and on |
 
@@ -140,6 +166,7 @@ Defaults: personal projects may use a public remote, work projects may not. Neit
 <root>/<project>/
   CLAUDE.md  README.md
   han/…            the method's documents (spec: brief, spec, plan, tasks, decisions; quick: scope)
+  han/archive/     earlier work cycles: <date>-<slug>/ with that cycle's documents
   han/runs/        define and module runs (git-ignored)
 ```
 
@@ -164,6 +191,12 @@ To reduce prompts, you can allow Han's own paths and tool in your Claude Code se
 
 The Bash pattern is `*/tools/han.py` and not `*/han/tools/han.py` because an installed plugin does not live in a folder called `han`: it sits at `<marketplace>/<plugin>/<version>/tools/han.py` in the plugin cache. Your project's own test command (npm, pytest, gradle, ...) is not covered by these rules; `/han:build` may prompt for it. Add a rule such as `Bash(npm test *)` to pre-approve it.
 
+**Outside documents need one rule.** Claude Code checks writes outside the working folder against `Edit` rules, and a plugin cannot grant them. For adopted projects with outside documents add this once to your settings (use your `workspaces_dir` if you changed it):
+
+```json
+{"permissions": {"allow": ["Edit(~/.han/workspaces/**)"]}}
+```
+
 ## Tests
 
 ```
@@ -171,6 +204,10 @@ python3 -m unittest discover -s tools
 python3 -m unittest discover -s modules/spec/tests
 python3 -m unittest discover -s modules/quick/tests
 ```
+
+## Migrating from Han 0.4
+
+Nothing to do. Entries without `cycle` are read as cycle 1. Methods that implement their own scaffold may ignore the two optional scaffold fields `existing` and `archives` (see [docs/define.md](docs/define.md)).
 
 ## Migrating from Han 0.2
 

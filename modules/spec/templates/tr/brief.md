@@ -1,6 +1,12 @@
 # {{name}} — özet
 Status: draft
 
+<!-- han:existing -->
+## Mevcut durum
+<!-- Var olan proje: bugün ne var, okuduklarına dayanarak (README, klasör yapısı, derleme ve test düzeni, arşivlenmiş döngüler), dosya göndermeleriyle. Kapsam yalnız bu döngünün değişikliği, ürünün tamamı değil. -->
+{{archives}}
+
+<!-- /han:existing -->
 ## Sorun
 <!-- Tek paragraf: gözlenen acı, kim yaşıyor, ne sıklıkla, bugün neye mal oluyor. Çözüm değil, olgular. -->
 

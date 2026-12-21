@@ -66,6 +66,12 @@ han/runs/
 """
 
 ROOT_TEMPLATE_FILES = ["CLAUDE.md", "README.md"]
+BLOCK_TEMPLATE = "claude-block.md"
+CLAUDE_BLOCK_MARKERS = ("<!-- han:start -->", "<!-- han:end -->")
+IGNORE_BLOCK_MARKERS = ("# han:start", "# han:end")
+IGNORE_BLOCK_BODY = "han/runs/\n"
+ARCHIVE_DIR = "han/archive"
+CYCLE_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
 
 
 class Fail(Exception):
@@ -128,9 +134,20 @@ def load_config():
 def normalize_project(p):
     """Bring a Han 0.2 project entry (no `method`) up to the 0.3 shape, in memory: the original method module,
     the old phase becomes the stage of the `define` phase, the old lane name is mapped."""
-    if not isinstance(p, dict) or "method" in p:
+    if not isinstance(p, dict):
+        return p
+    if "method" in p:
+        if "cycle" in p and "cycles" in p and "docs" in p:
+            return p
+        p = dict(p)
+        p.setdefault("cycle", 1)
+        p.setdefault("cycles", [])
+        p.setdefault("docs", "inside")
         return p
     p = dict(p)
+    p.setdefault("cycle", 1)
+    p.setdefault("cycles", [])
+    p.setdefault("docs", "inside")
     p["method"] = DEFAULT_METHOD
     if p.get("phase") not in PHASES + SIDE_PHASES:
         p["stage"] = p.get("phase")
@@ -151,6 +168,21 @@ def load_plugins():
     if not isinstance(data, list):
         raise Fail("plugins.json must be a list", 2)
     return data
+
+
+def docs_base_of(p):
+    """The folder that holds the project's `han/` documents: the project itself, or its outside workspace."""
+    if p.get("docs") == "outside":
+        if not p.get("docs_base"):
+            raise Fail(f"project {p.get('name')!r} keeps its documents outside but has no docs_base; "
+                       "fix its entry in projects.json", 2)
+        return Path(p["docs_base"])
+    return Path(p["path"])
+
+
+def workspaces_dir(cfg):
+    raw = cfg.get("workspaces_dir")
+    return Path(raw).expanduser() if raw else data_home() / "workspaces"
 
 
 def find_project(name):
@@ -237,6 +269,12 @@ def cmd_config(args):
         if args.value.lower() not in ("true", "false"):
             raise Fail("parallel_devices must be true or false")
         cfg["parallel_devices"] = args.value.lower() == "true"
+    elif parts == ["workspaces_dir"]:
+        path = Path(args.value).expanduser()
+        if not path.is_absolute() or "\n" in args.value:
+            raise Fail("workspaces_dir must be an absolute path (a leading ~ is fine)")
+        check_workspace_location(path, cfg, load_projects())
+        cfg["workspaces_dir"] = args.value
     elif parts == ["default_method"]:
         valid_name(args.value, "method")
         resolve_method(args.value, for_new=True)
@@ -244,7 +282,7 @@ def cmd_config(args):
     elif len(parts) == 3 and parts[0] == "policies" and parts[1] in KINDS and parts[2] in POLICY_FIELDS:
         cfg.setdefault("policies", {}).setdefault(parts[1], {})[parts[2]] = parse_policy_value(parts[2], args.value)
     else:
-        raise Fail(f"cannot set {args.key!r}; settable: language, parallel_devices, default_method, policies.<personal|work>.<{'|'.join(POLICY_FIELDS)}> (use `root` for roots)")
+        raise Fail(f"cannot set {args.key!r}; settable: language, parallel_devices, default_method, workspaces_dir, policies.<personal|work>.<{'|'.join(POLICY_FIELDS)}> (use `root` for roots)")
     write_json(data_home() / "config.json", cfg)
     out({"ok": True, "key": args.key})
     return 0
@@ -302,18 +340,23 @@ def clear_folder(path):
             child.unlink(missing_ok=True)
 
 
-def cmd_new(args):
-    name = valid_name(args.name, "project name")
-    cfg = load_config()
-    lang = args.language or cfg.get("language", "en")
-    if lang not in LANGS:
-        raise Fail(f"language must be one of {', '.join(LANGS)}")
+def choose_method(cfg, args):
     method = args.method or cfg.get("default_method", DEFAULT_METHOD)
     valid_name(method, "method")
     mod, mentry = resolve_method(method, for_new=True)
     lane = args.lane or mentry["default_lane"]
     if lane not in mentry["lanes"]:
         raise Fail(f"lane {lane!r} is not offered by method {method!r}; lanes: {', '.join(mentry['lanes'])}")
+    return method, mod, mentry, lane
+
+
+def cmd_new(args):
+    name = valid_name(args.name, "project name")
+    cfg = load_config()
+    lang = args.language or cfg.get("language", "en")
+    if lang not in LANGS:
+        raise Fail(f"language must be one of {', '.join(LANGS)}")
+    method, mod, mentry, lane = choose_method(cfg, args)
     valid_name(args.root, "root id")
     root = next((r for r in cfg.get("roots", []) if r.get("id") == args.root), None)
     if root is None:
@@ -375,11 +418,588 @@ def cmd_new(args):
         raise
     entry = {"name": name, "path": str(proj), "root": args.root, "kind": kind, "method": method, "lane": sc["lane"],
              "phase": "define", "stage": sc["stage"], "language": lang, "created": date, "updated": date,
-             "platforms": detect_platforms(proj), "platforms_manual": False, "module_prefs": {}}
+             "platforms": detect_platforms(proj), "platforms_manual": False, "module_prefs": {},
+             "docs": "inside", "docs_base": str(proj)}
     apply_report(entry, rep)
     projects.append(entry)
     write_json(data_home() / "projects.json", projects)
-    out({**entry, "docs_dir": str(proj / "han"), "docs": rep["docs"], "guides": method_guides(mod, mentry)})
+    out({**entry, "docs_dir": str(proj / "han"), "docs": rep["docs"], "docs_mode": "inside",
+         "guides": method_guides(mod, mentry)})
+    return 0
+
+
+# ---- adopt / detach / cycle ----
+
+def read_bytes_or_none(path):
+    try:
+        return Path(path).read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def decode_text(raw, path):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fail(f"{path} is not valid UTF-8; Han will not edit it")
+
+
+def find_block(text, markers, label="file", strict=True):
+    """(start, end) of the marked block, `end` after the closing line, or None. Markers count only as whole lines:
+    anything else (an inline mention, `# han:startup`, a second pair) is ambiguous and refused."""
+    starts, ends, offset = [], [], 0
+    for line in text.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        if stripped == markers[0]:
+            starts.append(offset)
+        elif stripped == markers[1]:
+            ends.append((offset, len(line)))
+        offset += len(line)
+    mentions = text.count(markers[0]) + text.count(markers[1])
+    if not starts and not ends:
+        if mentions and strict:
+            raise Fail(f"{label} mentions {markers[0]!r} or {markers[1]!r} outside a block of its own; "
+                       "remove or reword that mention first")
+        return None
+    if len(starts) == 1 and len(ends) == 1 and mentions == 2 and starts[0] < ends[0][0]:
+        return starts[0], ends[0][0] + ends[0][1]
+    raise Fail(f"{label} has Han markers that are not exactly one start and one end line ({markers[0]!r}, "
+               f"{markers[1]!r}); fix them first")
+
+
+def put_block(text, markers, body, label="file"):
+    """Append the marked block (or replace an existing one in place).
+    -> (new text, "created"|"appended"|"replaced", the separator inserted before the block)"""
+    block = f"{markers[0]}\n{body.strip(chr(10))}\n{markers[1]}\n"
+    found = find_block(text, markers, label)
+    if found:
+        return text[:found[0]] + block + text[found[1]:], "replaced", ""
+    if not text:
+        return block, "created", ""
+    sep = "\n" if text.endswith("\n") else "\n\n"
+    return text + sep + block, "appended", sep
+
+
+def remove_block(text, markers, sep="\n", label="file"):
+    """The text without the marked block and the separator put before it, or None when there is no block."""
+    found = find_block(text, markers, label, strict=False)
+    if not found:
+        return None
+    before = text[:found[0]]
+    if sep and before.endswith(sep):
+        before = before[:-len(sep)]
+    return before + text[found[1]:]
+
+
+def git_run(path, *argv):
+    return subprocess.run(["git", "-C", str(path), *argv], capture_output=True, text=True)
+
+
+def is_git_worktree(path):
+    r = git_run(path, "rev-parse", "--is-inside-work-tree")
+    if r.returncode == 0:
+        return r.stdout.strip() == "true"
+    if "not a git repository" in r.stderr:
+        return False
+    raise Fail("git could not inspect the folder: " + r.stderr.strip(), 2)
+
+
+def fold(path):
+    """A comparable form of a path: real path, normalised, case-folded where the filesystem usually is."""
+    real = os.path.normcase(os.path.realpath(path))
+    return real.casefold() if sys.platform in ("darwin", "win32") else real
+
+
+def same_path(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return fold(a) == fold(b)
+
+
+def within(child, parent):
+    """True when `child` is `parent` or inside it."""
+    c, p = fold(child), fold(parent).rstrip(os.sep)
+    return c == p or c.startswith(p + os.sep) or same_path(child, parent)
+
+
+def han_owned_folders(cfg, projects):
+    """(label, path) of folders Han itself uses: data home, the workspaces folder and every outside documents folder."""
+    res = [("Han's data home", data_home()), ("the workspaces folder", workspaces_dir(cfg))]
+    for p in projects:
+        if p.get("docs") == "outside" and p.get("docs_base"):
+            res.append((f"the documents of project {p.get('name')!r}", Path(p["docs_base"])))
+    return res
+
+
+def registered_places(cfg, projects):
+    """(label, path) of every registered project and configured root."""
+    res = []
+    for p in projects:
+        if p.get("path"):
+            res.append((f"the registered project {p.get('name')!r}", Path(p["path"])))
+    for r in cfg.get("roots", []):
+        res.append((f"the root {r.get('id')!r}", Path(r["path"]).expanduser()))
+    return res
+
+
+def check_workspace_location(ws_dir, cfg, projects, extra=()):
+    """Refuse a workspaces folder that is a symlink or overlaps any project, root or Han folder."""
+    if Path(ws_dir).is_symlink():
+        raise Fail(f"{ws_dir} is a symbolic link; use a real folder")
+    for label, other in list(registered_places(cfg, projects)) + [("the project folder", e) for e in extra]:
+        if within(ws_dir, other) or within(other, ws_dir):
+            raise Fail(f"{ws_dir} overlaps {label} ({other}); choose a separate folder")
+    if within(data_home(), ws_dir):
+        raise Fail(f"{ws_dir} contains Han's data home; choose a separate folder")
+
+
+def check_adopt_path(raw_path, cfg, projects, inside_mode=True):
+    """The resolved folder to adopt, or a refusal."""
+    raw = Path(raw_path).expanduser()
+    if not raw.is_dir():
+        raise Fail(f"{raw} does not exist or is not a directory")
+    path = raw.resolve()
+    if path == Path(path.anchor) or same_path(path, os.path.expanduser("~")):
+        raise Fail(f"refusing to adopt {path}: it is the filesystem root or the home folder")
+    for r in cfg.get("roots", []):
+        rp = Path(r["path"]).expanduser()
+        if same_path(path, rp):
+            raise Fail(f"{path} is the project root {r.get('id')!r} itself; adopt a project folder inside it")
+        if within(rp, path):
+            raise Fail(f"{path} contains the project root {r.get('id')!r}; adopt a project folder inside it")
+    for p in projects:
+        if not p.get("path"):
+            continue
+        pp = Path(p["path"])
+        if within(path, pp):
+            raise Fail(f"{path} is, or is inside, the registered project {p.get('name')!r}")
+        if within(pp, path):
+            raise Fail(f"{path} contains the registered project {p.get('name')!r}")
+    for label, folder in han_owned_folders(cfg, projects):
+        if within(path, folder) or within(folder, path):
+            raise Fail(f"{path} overlaps {label} ({folder}); Han's own folders cannot be adopted")
+    if inside_mode and ((path / "han").exists() or (path / "han").is_symlink()):
+        raise Fail(f"{path / 'han'} already exists; this folder looks managed already")
+    return path
+
+
+def adopt_kind(args, cfg, path):
+    """-> (root id or None, kind): from --root, else the root containing the path, else --kind."""
+    roots = cfg.get("roots", [])
+    if args.root:
+        valid_name(args.root, "root id")
+        root = next((r for r in roots if r.get("id") == args.root), None)
+        if root is None:
+            raise Fail(f"unknown root {args.root!r}")
+        return root["id"], root.get("kind")
+    containing = [r for r in roots if within(path, Path(r["path"]).expanduser())]
+    if containing:
+        root = max(containing, key=lambda r: len(str(Path(r["path"]).expanduser().resolve())))
+        if args.kind and args.kind != root.get("kind"):
+            raise Fail(f"{path} is inside root {root['id']!r} (kind {root.get('kind')}); --kind {args.kind} disagrees")
+        return root["id"], root.get("kind")
+    if args.kind:
+        return None, args.kind
+    raise Fail(f"{path} is not inside a configured root; pass --kind personal|work (or --root ID)")
+
+
+def snapshot_top(path):
+    """Top-level names of a folder, with the modification time of `han/` when there is one."""
+    names = {n: None for n in os.listdir(path)}
+    han = Path(path) / "han"
+    if han.exists() or han.is_symlink():
+        names["han"] = os.lstat(han).st_mtime_ns
+    return names
+
+
+def leaked_since(path, snap):
+    """(new top-level names, whether an existing `han/` changed) since `snap`."""
+    now = snapshot_top(path)
+    new = sorted(n for n in now if n not in snap)
+    changed = "han" in snap and now.get("han") != snap["han"]
+    return new, changed
+
+
+def remove_new_entries(path, snap):
+    for n in os.listdir(path):
+        if n in snap:
+            continue
+        target = Path(path) / n
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target, ignore_errors=True)
+        else:
+            target.unlink(missing_ok=True)
+
+
+def check_not_leaked(path, snap, what):
+    new, changed = leaked_since(path, snap)
+    if new or changed:
+        raise Fail(f"{what} wrote into the project folder ({', '.join(new) or 'han/'}): the method does not honour "
+                   "docs_base; nothing was kept")
+
+
+def commit_workspace(ws, message, cfg, kind):
+    """Commit everything in the workspace (no AI attribution). -> a warning text, or None when it worked."""
+    cmd = ["git", "-C", str(ws), "-c", "commit.gpgsign=false"]
+    email = cfg.get("policies", {}).get(kind, {}).get("git_email")
+    if email:
+        # persist it in the workspace repo so later commits (the build skill) use the same identity
+        git_run(ws, "config", "user.email", email)
+        cmd += ["-c", f"user.email={email}"]
+    elif not git_run(ws, "config", "user.email").stdout.strip():
+        cmd += ["-c", "user.email=han@localhost"]
+    if not git_run(ws, "config", "user.name").stdout.strip():
+        cmd += ["-c", "user.name=Han"]
+    for argv in (["add", "-A"], ["commit", "--no-verify", "-q", "-m", message]):
+        r = subprocess.run(cmd + argv, capture_output=True, text=True)
+        if r.returncode != 0:
+            return f"could not commit in the workspace {ws}: {r.stderr.strip() or r.stdout.strip()}"
+    return None
+
+
+def cmd_adopt(args):
+    name = valid_name(args.name, "project name")
+    cfg = load_config()
+    lang = args.language or cfg.get("language", "en")
+    if lang not in LANGS:
+        raise Fail(f"language must be one of {', '.join(LANGS)}")
+    outside = args.docs != "inside"
+    method, mod, mentry, lane = choose_method(cfg, args)
+    if outside and not mentry.get("docs_base"):
+        raise Fail(f"method {method!r} does not declare docs_base support, so it cannot keep documents outside the "
+                   "project; adopt with `--docs inside` or use another method")
+    projects = load_projects()
+    if any(p.get("name") == name for p in projects):
+        raise Fail(f"project {name!r} already exists")
+    path = check_adopt_path(args.path, cfg, projects, inside_mode=not outside)
+    root_id, kind = adopt_kind(args, cfg, path)
+    if kind not in KINDS:
+        raise Fail(f"unknown project kind {kind!r}")
+    if kind not in mentry["kinds"]:
+        raise Fail(f"method {method!r} is not allowed for {kind} projects")
+    if mentry.get("roots") and root_id not in mentry["roots"]:
+        raise Fail(f"method {method!r} is not allowed in root {root_id!r}")
+    template = TEMPLATES_DIR / lang / BLOCK_TEMPLATE
+    if not outside and not template.is_file():
+        raise Fail(f"missing template: {template}", 2)
+    git_existed = (path / ".git").exists() or (path / ".git").is_symlink()
+    if not is_git_worktree(path):
+        if args.git_init and git_existed:
+            raise Fail(f"a .git exists in {path} but is not a valid repository; repair it yourself "
+                       "(Han will not run git init over it)", 2)
+        if not args.git_init:
+            raise Fail(f"{path} is not a git work tree: run `git init` yourself or pass `--git-init`", 2)
+    workspace = None
+    if outside:
+        ws_root = workspaces_dir(cfg)
+        check_workspace_location(ws_root, cfg, projects, extra=[path])
+        workspace = ws_root.resolve() / name
+        if workspace.is_symlink() or (ws_root / name).is_symlink():
+            raise Fail(f"workspace {ws_root / name} is a symbolic link; use a real folder")
+        if workspace.exists() and (not workspace.is_dir() or any(workspace.iterdir())):
+            raise Fail(f"workspace {workspace} already exists and is not empty; to adopt again after a detach, "
+                       "move or remove that folder first")
+    base = workspace or path
+
+    claude_path, ignore_path = path / "CLAUDE.md", path / ".gitignore"
+    orig = {claude_path: None, ignore_path: None}
+    claude_text = ignore_text = ""
+    if not outside:
+        for f in (claude_path, ignore_path):
+            if f.is_symlink():
+                raise Fail(f"{f} is a symbolic link; Han will not write through it")
+            orig[f] = read_bytes_or_none(f)
+        claude_text = decode_text(orig[claude_path], claude_path) if orig[claude_path] is not None else ""
+        ignore_text = decode_text(orig[ignore_path], ignore_path) if orig[ignore_path] is not None else ""
+        # Validate the markers before anything is created.
+        find_block(claude_text, CLAUDE_BLOCK_MARKERS, "CLAUDE.md")
+        find_block(ignore_text, IGNORE_BLOCK_MARKERS, ".gitignore")
+    date = today()
+    git_inited = workspace_made = False
+    wrote = {}
+    snap = None
+    warnings = []
+    try:
+        if not is_git_worktree(path):
+            r = subprocess.run(["git", "init", "-b", "main", str(path)], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise Fail("git init failed: " + r.stderr.strip(), 2)
+            git_inited = True
+        want = cfg.get("policies", {}).get(kind, {}).get("git_email")
+        have = git_run(path, "config", "user.email").stdout.strip()
+        if want and have != want:
+            warnings.append(f"policy git_email for {kind} is {want!r} but the repository's effective user.email is "
+                            f"{have or '(unset)'!r}; Han does not change it")
+        if outside:
+            snap = snapshot_top(path)
+            workspace_made = not workspace.exists()
+            workspace.mkdir(parents=True, exist_ok=True)
+            r = subprocess.run(["git", "init", "-b", "main", str(workspace)], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise Fail("git init of the workspace failed: " + r.stderr.strip(), 2)
+            (workspace / ".gitignore").write_text(IGNORE_BLOCK_BODY, encoding="utf-8")
+        sc = run_define(path, mod, mentry, "scaffold", {"project": str(path), "name": name, "language": lang,
+                                                        "lane": lane, "kind": kind, "existing": True}, base=base)
+        if sc["status"] != "ok":
+            raise Fail(f"method {method!r} could not scaffold the project: {sc['summary']}")
+        rep = run_define(path, mod, mentry, "report", {"project": str(path)}, base=base)
+        if outside:
+            check_not_leaked(path, snap, f"method {method!r}")
+        if normalize_docs(rep):
+            core_decisions_file(base, name, lang)
+        seps = {}
+        if outside:
+            touched = {"project": "untouched" if not git_inited else "git init only", "git_init": git_inited,
+                       "workspace": str(workspace)}
+        else:
+            values = {"name": name, "date": date, "kind": kind, "method": method, "lane": sc["lane"],
+                      "docs": ", ".join(f"`{d}`" for d in rep["docs"]["all"]) or "(none)",
+                      "how": rep["docs"].get("how") or "",
+                      "decisions": rep["docs"].get("decisions") or CORE_DECISIONS}
+            claude_new, claude_how, seps["claude"] = put_block(
+                claude_text, CLAUDE_BLOCK_MARKERS, render(template.read_text(encoding="utf-8"), values), "CLAUDE.md")
+            ignore_new, ignore_how, seps["ignore"] = put_block(
+                ignore_text, IGNORE_BLOCK_MARKERS, IGNORE_BLOCK_BODY, ".gitignore")
+            for f, new in ((claude_path, claude_new), (ignore_path, ignore_new)):
+                if read_bytes_or_none(f) != orig[f]:
+                    raise Fail(f"{f} changed while Han was adopting the project; nothing of yours was overwritten")
+            for f, new in ((claude_path, claude_new), (ignore_path, ignore_new)):
+                data = new.encode("utf-8")
+                f.write_bytes(data)
+                wrote[f] = data
+            touched = {"CLAUDE.md": claude_how, ".gitignore": ignore_how, "git_init": git_inited}
+        entry = {"name": name, "path": str(path), "root": root_id, "kind": kind, "method": method, "lane": sc["lane"],
+                 "phase": "define", "stage": sc["stage"], "language": lang, "created": date, "updated": date,
+                 "platforms": detect_platforms(path), "platforms_manual": False, "module_prefs": {},
+                 "adopted": True, "cycle": 1, "cycles": [], "cycle_started": date,
+                 "docs": "outside" if outside else "inside", "docs_base": str(base),
+                 "claude_md_created": (not outside) and orig[claude_path] is None,
+                 "gitignore_created": (not outside) and orig[ignore_path] is None,
+                 "claude_md_sep": seps.get("claude", ""), "gitignore_sep": seps.get("ignore", "")}
+        apply_report(entry, rep)
+        projects.append(entry)
+        write_json(data_home() / "projects.json", projects)
+    except BaseException as exc:
+        leaked = leaked_since(path, snap)[0] if outside and snap is not None else []
+        if outside:
+            if workspace_made:
+                shutil.rmtree(workspace, ignore_errors=True)
+            elif workspace.is_dir():
+                clear_folder(workspace)
+            if snap is not None:
+                remove_new_entries(path, snap)
+        else:
+            shutil.rmtree(path / "han", ignore_errors=True)
+            for f, data in wrote.items():
+                if read_bytes_or_none(f) == data:
+                    if orig[f] is None:
+                        f.unlink(missing_ok=True)
+                    else:
+                        f.write_bytes(orig[f])
+        if git_inited:
+            shutil.rmtree(path / ".git", ignore_errors=True)
+        if leaked and isinstance(exc, Fail):
+            raise Fail(f"{exc}; the method also wrote into the project ({', '.join(leaked)}), which was removed",
+                       exc.code) from exc
+        raise
+    if outside:
+        warning = commit_workspace(workspace, f"Han: adopt {name} (cycle 1)", cfg, kind)
+        if warning:
+            warnings.append(warning)
+    out({**entry, "docs_dir": str(base / "han"), "docs": rep["docs"], "docs_mode": entry["docs"],
+         "guides": method_guides(mod, mentry),
+         "warnings": warnings, "touched": touched})
+    return 0
+
+
+def cmd_detach(args):
+    p = find_project(args.name)
+    path = Path(p["path"])
+    pending = {}
+    if p.get("adopted") and p.get("docs") != "outside" and path.is_dir():
+        for fname, markers, created_key, sep_key in (
+                ("CLAUDE.md", CLAUDE_BLOCK_MARKERS, "claude_md_created", "claude_md_sep"),
+                (".gitignore", IGNORE_BLOCK_MARKERS, "gitignore_created", "gitignore_sep")):
+            f = path / fname
+            if f.is_symlink():
+                continue
+            raw = read_bytes_or_none(f)
+            if raw is None:
+                continue
+            sep = p.get(sep_key)
+            new = remove_block(decode_text(raw, f), markers, "\n" if sep is None else sep, fname)
+            if new is not None:
+                pending[f] = (new, bool(p.get(created_key)) and not new.strip())
+    removed = {}
+    for f, (new, delete) in pending.items():  # every file was validated above; now edit
+        if delete:
+            f.unlink()
+            removed[f.name] = "deleted"
+        else:
+            f.write_bytes(new.encode("utf-8"))
+            removed[f.name] = "block removed"
+    projects = [x for x in load_projects() if x.get("name") != p["name"]]
+    write_json(data_home() / "projects.json", projects)
+    base = docs_base_of(p)
+    han_kept = (base / "han").is_dir()
+    where = f"the workspace {base}" if base != path else "the han/ folder"
+    out({"detached": p["name"], "path": str(path), "adopted": bool(p.get("adopted")), "removed": removed,
+         "han_kept": han_kept, "docs_base": str(base),
+         "message": (f"Unregistered {p['name']}. The documents were left in place in {where}; to adopt the folder "
+                     "again, move or remove them first" if han_kept else f"Unregistered {p['name']}.")})
+    return 0
+
+
+def list_files_under(base, skip):
+    """Relative posix paths of files and symlinks under `base`, not entering the `skip` folders (relative names)."""
+    res = set()
+    for dirpath, dirnames, filenames in os.walk(base):
+        rel = Path(dirpath).relative_to(base)
+        dirnames[:] = [d for d in dirnames if (rel / d).as_posix() not in skip]
+        for d in dirnames:
+            if (Path(dirpath) / d).is_symlink():
+                res.add((rel / d).as_posix())
+        for f in filenames:
+            res.add((rel / f).as_posix())
+    return res
+
+
+def archive_dirs(project):
+    base = Path(project) / ARCHIVE_DIR
+    if not base.is_dir():
+        return []
+    return [f"{ARCHIVE_DIR}/{d.name}" for d in sorted(base.iterdir()) if d.is_dir()]
+
+
+DATED_ENTRY_RE = re.compile(r"^- (\d{4}-\d{2}-\d{2}): (.*\S)\s*$")
+
+
+def seed_decisions(source, dest_base, name, language):
+    """Create the project-level decisions log from the dated list entries of an archived document (if it is missing)."""
+    dest = Path(dest_base) / CORE_DECISIONS
+    if dest.exists():
+        return
+    entries, cur = [], None
+    try:
+        lines = Path(source).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        m = DATED_ENTRY_RE.match(line)
+        if m:
+            cur = [m.group(1), m.group(2), []]
+            entries.append(cur)
+        elif cur is not None and line.startswith("  ") and line.strip():
+            cur[2].append(line.strip())
+        else:
+            cur = None
+    core_decisions_file(dest_base, name, language)
+    text = dest.read_text(encoding="utf-8").rstrip("\n")
+    for date, first, rest in entries:
+        body = "\n".join(rest) or first
+        text += f"\n\n## {date} - {first[:80]}\n{body}"
+    dest.write_text(text + "\n", encoding="utf-8")
+
+
+def cmd_cycle(args):
+    p = find_project(args.name)
+    slug = args.title
+    if not isinstance(slug, str) or not CYCLE_SLUG_RE.match(slug):
+        raise Fail(f"invalid title {slug!r}: must match {CYCLE_SLUG_RE.pattern}")
+    if p["phase"] not in FINAL_PHASES:
+        raise Fail(f"cannot start a new cycle while the project is {p['phase']}: finish it (done) or drop it first")
+    mod, entry = project_method(p)
+    outside = p.get("docs") == "outside"
+    if outside and not entry.get("docs_base"):
+        raise Fail(f"method {p['method']!r} does not declare docs_base support; its outside documents cannot be cycled")
+    code_dir = Path(p["path"])
+    project = docs_base_of(p)
+    rep = define_report(p, mod, entry, save=False)
+    han_dir = project / "han"
+    archive_rel = f"{ARCHIVE_DIR}/{today()}-{slug}"
+    archive = project / archive_rel
+    if archive.exists() or archive.is_symlink():
+        raise Fail(f"{archive_rel} already exists; pick another title")
+    docs = rep["docs"]
+    keep = docs.get("decisions")
+    moves = []
+    for rel in docs["all"]:
+        if rel == keep or rel.startswith((ARCHIVE_DIR + "/", "han/runs/")) or not rel.startswith("han/"):
+            continue
+        src = project / rel
+        if not (src.exists() or src.is_symlink()):
+            continue
+        if ".." in Path(rel).parts or not inside(src.parent, han_dir):
+            raise Fail(f"{rel} would leave han/; refusing to move it")
+        if src.is_symlink() or not inside(src, han_dir):
+            raise Fail(f"{rel} is a link out of han/; refusing to move it")
+        moves.append((src, archive / Path(rel).relative_to("han")))
+    if not moves:
+        raise Fail("nothing to archive: none of the method's documents exist")
+    leftover = list_files_under(han_dir, {"runs", "archive"})
+    made_archive_root = not (project / ARCHIVE_DIR).exists()
+    snap = snapshot_top(code_dir) if outside else None
+    how_rel = docs.get("how")
+    done = []
+    try:
+        for src, dst in moves:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src, dst)
+            done.append((src, dst))
+        if how_rel and keep == CORE_DECISIONS:
+            seed_decisions(archive / Path(how_rel).relative_to("han"), project, p["name"], p.get("language", "en"))
+        sc = run_define(code_dir, mod, entry, "scaffold",
+                        {"project": str(code_dir), "name": p["name"], "language": p.get("language", "en"),
+                         "lane": p["lane"], "kind": p["kind"], "existing": True,
+                         "archives": archive_dirs(project)}, base=project)
+        if sc["status"] != "ok":
+            raise Fail(f"method {p['method']!r} could not scaffold the new cycle: {sc['summary']}")
+        rep2 = define_report(p, mod, entry, save=False)
+        if outside:
+            check_not_leaked(code_dir, snap, f"method {p['method']!r}")
+        if normalize_docs(rep2):
+            core_decisions_file(project, p["name"], p.get("language", "en"))
+        started = p.get("cycle_started") or p.get("created") or today()
+        p["cycles"] = list(p.get("cycles") or []) + [{"cycle": p.get("cycle", 1), "title": slug,
+                                                      "archived_to": archive_rel, "started": started,
+                                                      "finished": p.get("updated") or today()}]
+        p["cycle"] = p.get("cycle", 1) + 1
+        p["cycle_started"] = today()
+        p["phase"] = "define"
+        p["stage"] = sc["stage"]
+        p["lane"] = sc["lane"]
+        p.pop("parked_from", None)
+        apply_report(p, rep2)
+        p["updated"] = today()
+        save_project(p)
+    except BaseException as exc:
+        leaked = leaked_since(code_dir, snap)[0] if snap is not None else []
+        for f in sorted(list_files_under(han_dir, {"runs", "archive"}) - leftover, reverse=True):
+            target = han_dir / f
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target, ignore_errors=True)
+            else:
+                target.unlink(missing_ok=True)
+        for src, dst in reversed(done):
+            src.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(dst, src)
+        shutil.rmtree(archive, ignore_errors=True)
+        if made_archive_root:
+            shutil.rmtree(project / ARCHIVE_DIR, ignore_errors=True)
+        if snap is not None:
+            remove_new_entries(code_dir, snap)
+        if leaked and isinstance(exc, Fail):
+            raise Fail(f"{exc}; the method also wrote into the project ({', '.join(leaked)}), which was removed",
+                       exc.code) from exc
+        raise
+    warning = None
+    if outside:
+        warning = commit_workspace(project, f"Han: archive cycle {p['cycle'] - 1} ({slug}), start cycle {p['cycle']}",
+                                   load_config(), p["kind"])
+    out({**p, "next": effective_next(p), "archived_to": archive_rel, "docs": rep2["docs"],
+         "guides": method_guides(mod, entry), "archives": archive_dirs(project),
+         "warnings": [warning] if warning else []})
     return 0
 
 
@@ -399,7 +1019,7 @@ def project_at(cwd, projects):
             pp = Path(p["path"]).resolve()
         except (KeyError, OSError):
             continue
-        if here == pp or pp in here.parents:
+        if within(here, pp):
             if best is None or len(str(pp)) > len(str(Path(best["path"]).resolve())):
                 best = p
     return best
@@ -407,7 +1027,8 @@ def project_at(cwd, projects):
 
 def cmd_where(args):
     p = project_at(args.cwd or os.getcwd(), load_projects())
-    out({**p, "next": effective_next(p)} if p else None)
+    out({**p, "next": effective_next(p), "docs_base": str(docs_base_of(p)),
+         "docs_dir": str(docs_base_of(p) / "han")} if p else None)
     return 0
 
 
@@ -450,16 +1071,21 @@ def method_guides(mod, entry):
     return res
 
 
-def run_define(project, mod, entry, action, fields):
+def run_define(project, mod, entry, action, fields, base=None):
     """Write input.json, run the method's entry, validate output.json against the action's contract and return it.
     A module that cannot run (timeout, cannot start) is `blocked` (exit 3); invalid output is exit 1."""
     in_name, out_name = DEFINE_CONTRACTS[action]
     project = Path(project)
+    base = Path(base) if base else project
     if not project.is_dir():
         raise Fail(f"project folder {project} does not exist; restore it, or drop the project with "
                    "`phase --to dropped`", 2)
+    if not base.is_dir():
+        raise Fail(f"documents folder {base} does not exist; restore it, or drop the project with "
+                   "`phase --to dropped`", 2)
+    fields = {**fields, "docs_base": str(base)}
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    runs_dir = project / "han" / "runs"
+    runs_dir = base / "han" / "runs"
     out_dir = runs_dir / stamp / f"define-{action}"
     out_dir.mkdir(parents=True)
     input_path, output_path = out_dir / "input.json", out_dir / "output.json"
@@ -475,7 +1101,7 @@ def run_define(project, mod, entry, action, fields):
         raise Fail(f"{label}: {problem}", 3)
     try:
         result = json.loads(output_path.read_text(encoding="utf-8"))
-        errors = validate_contract(out_name, result, project=str(project))
+        errors = validate_contract(out_name, result, project=str(base))
     except OSError:
         result, errors = None, [f"output.json was not written (exit {code}; see {out_dir / 'runner.log'})"]
     except json.JSONDecodeError as e:
@@ -507,10 +1133,10 @@ def prune_report_runs(runs_dir, keep=KEEP_REPORT_RUNS):
 
 
 def normalize_docs(rep):
-    """Fill `docs.context` (default: all documents) and, when the method names no decisions document, the core's own.
-    Returns True when the core keeps the decisions document."""
+    """Fill `docs.context` (default: all documents) and, when the method names no decisions document (or names its
+    how-document as the decisions log), the core's own. Returns True when the core keeps the decisions document."""
     docs = rep["docs"]
-    core_owned = docs.get("decisions") is None
+    core_owned = docs.get("decisions") is None or docs.get("decisions") == docs.get("how")
     if core_owned:
         docs["decisions"] = CORE_DECISIONS
         if CORE_DECISIONS not in docs["all"]:
@@ -554,7 +1180,7 @@ def save_project(p):
 
 
 def define_report(p, mod, entry, save=True):
-    rep = run_define(p["path"], mod, entry, "report", {"project": str(Path(p["path"]))})
+    rep = run_define(p["path"], mod, entry, "report", {"project": str(Path(p["path"]))}, base=docs_base_of(p))
     normalize_docs(rep)
     apply_report(p, rep)
     if save:
@@ -564,7 +1190,7 @@ def define_report(p, mod, entry, save=True):
 
 def define_gate(p, mod, entry, to, approved):
     res = run_define(p["path"], mod, entry, "gate", {"project": str(Path(p["path"])), "to": to,
-                                                    "approved_by_user": bool(approved)})
+                                                    "approved_by_user": bool(approved)}, base=docs_base_of(p))
     p["stage"] = res["stage"]
     return res
 
@@ -707,11 +1333,13 @@ def cmd_define(args):
         if which not in GUIDE_KEYS:
             raise Fail(f"--which must be one of {', '.join(GUIDE_KEYS)}", 2)
         path = method_guides(mod, entry)[which]
-        out({"method": mod["name"], "which": which, "path": path,
+        out({"method": mod["name"], "which": which, "path": path, "docs_dir": str(docs_base_of(p) / "han"),
+             "docs_base": str(docs_base_of(p)),
              "content": Path(path).read_text(encoding="utf-8") if path else None})
         return 0 if path else 1
     if args.action == "report":
-        out(define_report(p, mod, entry))
+        out({**define_report(p, mod, entry), "docs_dir": str(docs_base_of(p) / "han"),
+             "docs_base": str(docs_base_of(p))})
         return 0
     if args.action == "gate":
         if not args.to:
@@ -726,16 +1354,18 @@ def cmd_define(args):
     errors = validate_contract("define-update/v1", {"contract": "define-update/v1", "project": str(Path(p["path"])), "actions": actions})
     if errors:
         raise Fail("invalid actions: " + "; ".join(errors[:3]))
-    rep = run_define(p["path"], mod, entry, "report", {"project": str(Path(p["path"]))})
+    base = docs_base_of(p)
+    rep = run_define(p["path"], mod, entry, "report", {"project": str(Path(p["path"]))}, base=base)
     core_owned = normalize_docs(rep)
     mine = [a for a in actions if core_owned and a["type"] == "decision"]
     theirs = [a for a in actions if not (core_owned and a["type"] == "decision")]
     if theirs:
-        res = run_define(p["path"], mod, entry, "update", {"project": str(Path(p["path"])), "actions": theirs})
+        res = run_define(p["path"], mod, entry, "update", {"project": str(Path(p["path"])), "actions": theirs},
+                         base=base)
     else:
         res = {"contract": "define-update-result/v1", "ok": True, "applied": 0, "errors": []}
     if mine and res["ok"]:
-        path = core_decisions_file(p["path"], p["name"], p.get("language", "en"))
+        path = core_decisions_file(base, p["name"], p.get("language", "en"))
         text = path.read_text(encoding="utf-8").rstrip("\n") + "\n\n" + "\n".join(core_decision_text(a) for a in mine)
         path.write_text(text, encoding="utf-8")
         res = {**res, "applied": res["applied"] + len(mine)}
@@ -1008,6 +1638,8 @@ def validate_define_contract(name, obj, project=None):
     errors = []
     if name in ("define-scaffold/v1", "define-report-request/v1", "define-gate/v1", "define-update/v1"):
         check_path("project", obj.get("project"), errors)
+        if obj.get("docs_base") is not None:
+            check_path("docs_base", obj["docs_base"], errors)
     if name == "define-scaffold/v1":
         if not isinstance(obj.get("name"), str) or not NAME_RE.match(obj["name"]):
             errors.append(f"name must match {NAME_RE.pattern}")
@@ -1017,6 +1649,13 @@ def validate_define_contract(name, obj, project=None):
             errors.append("lane must be a non-empty string")
         if obj.get("kind") not in KINDS:
             errors.append(f"kind must be one of {list(KINDS)}")
+        if "existing" in obj and not isinstance(obj["existing"], bool):
+            errors.append("existing must be true or false")
+        if "archives" in obj:
+            for i, a in enumerate(str_list(obj, "archives", errors)):
+                problem = rel_path_problem(a)
+                if problem:
+                    errors.append(f"archives[{i}] {problem}")
     elif name == "define-scaffold-result/v1":
         if obj.get("status") not in ("ok", "fail"):
             errors.append("status must be ok or fail")
@@ -1297,7 +1936,7 @@ DEFAULT_LANE = "standard"
 GUIDE_KEYS = ("idea", "define", "build")
 MANIFEST_KEYS = {"schema", "name", "version", "summary", "slots"}
 SLOT_KEYS = {"slot", "platforms", "os", "requires", "entry", "timeout_s", "auto", "cost", "kinds", "roots"}
-DEFINE_KEYS = {"guides", "lanes", "default_lane", "plugin_stages"}
+DEFINE_KEYS = {"guides", "lanes", "default_lane", "plugin_stages", "docs_base"}
 ENTRY_KEYS = {"type", "argv"}
 REQUIRE_KEYS = {"bin", "sdk_subdir", "hint"}
 
@@ -1374,6 +2013,8 @@ def validate_define_keys(s):
             rest = v[len(MODULE_ROOT_PREFIX):]
             if not rest or ".." in rest.split("/") or "{" in rest or "$" in rest:
                 errors.append(f"guides.{k} must be a plain path inside the module root")
+    if "docs_base" in s and not isinstance(s["docs_base"], bool):
+        errors.append("docs_base must be true or false")
     ps = s.get("plugin_stages", [])
     if not (isinstance(ps, list) and all(isinstance(x, str) and NAME_RE.match(x) for x in ps) and len(set(ps)) == len(ps)):
         errors.append("plugin_stages must be a list of unique stage names")
@@ -1476,6 +2117,7 @@ def with_defaults(m):
             s.setdefault("lanes", [DEFAULT_LANE])
             s.setdefault("default_lane", s["lanes"][0])
             s.setdefault("plugin_stages", [])
+            s.setdefault("docs_base", False)
         s.setdefault("auto", False)
         s.setdefault("cost", "medium")
         s.setdefault("kinds", list(KINDS))
@@ -2154,7 +2796,7 @@ def module_run(args):
     in_name, out_name = SLOT_CONTRACTS[args.slot]
 
     project = str(Path(p["path"]))
-    runs_dir = Path(project) / "han" / "runs"
+    runs_dir = docs_base_of(p) / "han" / "runs"
     artifacts = [parse_artifact(a) for a in args.artifact or []]
     run_id = args.run
     if run_id and not RUN_ID_RE.match(run_id):
@@ -2248,8 +2890,9 @@ def build_context(cwd):
         nxt = nxt.get("text") if isinstance(nxt, dict) else None
         stage = f", stage {project['stage']}" if project.get("stage") and project.get("phase") == "define" else ""
         status = f"; status: {project['status_line']}" if project.get("status_line") else ""
+        where = f"; documents in {project['docs_base']}/han" if project.get("docs") == "outside" and project.get("docs_base") else ""
         lines.append(clip(f"Han project: {project.get('name')} ({project.get('kind')}, {project.get('method')} method, "
-                          f"{project.get('lane')} lane, phase {project.get('phase')}{stage}){status}; next: {nxt or 'none'}"))
+                          f"{project.get('lane')} lane, phase {project.get('phase')}{stage}){status}{where}; next: {nxt or 'none'}"))
         plugins = [p for p in plugins if project.get("kind") in p.get("kinds", [])]
     plugins = [p for p in plugins if isinstance(p, dict)]
     if plugins:
@@ -2315,6 +2958,28 @@ def build_parser():
     n.add_argument("--lane")
     n.add_argument("--language")
     n.set_defaults(fn=cmd_new)
+
+    ad = sub.add_parser("adopt")
+    ad.add_argument("--path", required=True)
+    ad.add_argument("--name", required=True)
+    grp = ad.add_mutually_exclusive_group()
+    grp.add_argument("--root")
+    grp.add_argument("--kind", choices=list(KINDS))
+    ad.add_argument("--method")
+    ad.add_argument("--lane")
+    ad.add_argument("--language")
+    ad.add_argument("--git-init", action="store_true")
+    ad.add_argument("--docs", choices=["outside", "inside"], default="outside")
+    ad.set_defaults(fn=cmd_adopt)
+
+    dt = sub.add_parser("detach")
+    dt.add_argument("--name", required=True)
+    dt.set_defaults(fn=cmd_detach)
+
+    cy = sub.add_parser("cycle")
+    cy.add_argument("--name", required=True)
+    cy.add_argument("--title", required=True)
+    cy.set_defaults(fn=cmd_cycle)
 
     sub.add_parser("list").set_defaults(fn=cmd_list)
 

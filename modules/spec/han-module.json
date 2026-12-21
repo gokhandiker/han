@@ -11,6 +11,7 @@
       "plugin_stages": ["idea", "spec"],
       "lanes": ["standard", "fast"],
       "default_lane": "standard",
+      "docs_base": true,
       "timeout_s": 60
     }
   ]

@@ -1,6 +1,6 @@
 {
   "name": "han",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "A steady workspace for building AI tools and plugins: a method-agnostic core (phases, gates, build, review) with pluggable define methods (spec-driven and quick built in), personal/work separation and generic plugin and module slots.",
   "author": {
     "name": "gokhandiker"

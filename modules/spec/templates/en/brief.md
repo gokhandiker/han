@@ -1,6 +1,12 @@
 # {{name}} — brief
 Status: draft
 
+<!-- han:existing -->
+## Current state
+<!-- Existing project: what is there today, from what you read (README, layout, build and test setup, archived cycles), with file references. Only this cycle's change is in scope, not the whole product. -->
+{{archives}}
+
+<!-- /han:existing -->
 ## Problem
 <!-- One paragraph: the observed pain, who feels it, how often, what it costs today. Facts, not the solution. -->
 

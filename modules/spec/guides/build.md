@@ -1,5 +1,7 @@
 # Spec method: build guide
 
+Every `han/...` path in this guide is relative to `docs_dir` (`HAN define report`, or `HAN where`): use absolute paths under it and never write documents under the project path.
+
 You follow this guide inside `/han:build`, after each wave whose tests and review have passed and before the commit. `HAN`, `NAME`, the safety rules and the language rule come from the skill that sent you here: never paste free text into a shell command, write free text with Write or Edit, and write documents in the project's own language.
 
 The goal: the documents describe the code that was built, not the code that was planned. Do the updates below directly in the documents listed by the report, in the same wave's commit.

@@ -166,6 +166,9 @@ def set_status(path, value):
         Path(path).write_text("".join(lines), encoding="utf-8")
 
 
+EXISTING_RE = re.compile(r"<!-- han:existing -->\n(.*?)<!-- /han:existing -->\n", re.S)
+
+
 def do_scaffold(project, inp):
     lane = inp["lane"]
     if lane not in LANES:
@@ -176,8 +179,12 @@ def do_scaffold(project, inp):
     dest = Path(project) / SCOPE
     if dest.exists():
         raise Refuse(f"already exists: {SCOPE}")
-    text = src.read_text(encoding="utf-8")
-    for k, v in {"name": inp["name"], "date": today(), "kind": inp["kind"]}.items():
+    existing = inp.get("existing") is True
+    text = EXISTING_RE.sub(lambda m: m.group(1) if existing else "", src.read_text(encoding="utf-8"))
+    archives = [a for a in inp.get("archives") or [] if isinstance(a, str)]
+    values = {"name": inp["name"], "date": today(), "kind": inp["kind"],
+              "archives": "\n".join(f"- `{a}`" for a in archives)}
+    for k, v in values.items():
         text = text.replace("{{" + k + "}}", v)
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text, encoding="utf-8")
@@ -300,7 +307,8 @@ def main(argv=None):
     if not isinstance(inp, dict) or inp.get("contract") != INPUT_CONTRACTS[args.action]:
         print(f"method.py: input must be a {INPUT_CONTRACTS[args.action]} object", file=sys.stderr)
         return 2
-    project = Path(args.project)
+    # The documents live under `docs_base` (an outside workspace) when the request names one, else in the project.
+    project = Path(inp.get("docs_base") or args.project)
     if not project.is_dir():
         print(f"method.py: project {project} is not a folder", file=sys.stderr)
         return 2

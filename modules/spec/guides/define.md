@@ -1,5 +1,7 @@
 # Spec method: define guide
 
+Every `han/...` path in this guide is relative to `docs_dir` (`HAN define report`, or `HAN where`): use absolute paths under it and never write documents under the project path.
+
 You follow this guide after `/han:spec` has resolved the project. `HAN`, `NAME`, the safety rules and the language rule come from the skill that sent you here: never paste free text into a shell command, write free text to files with Write or Edit, write documents in the project's own language, and do not rename template headings.
 
 The result of this guide is an approved spec (WHAT), an approved plan (HOW) and ordered tasks, with the project at stage `spec-approved`. Do not edit the `Status:` line (line 2) of any document: the method module writes `Status: approved` itself when the user's approval passes the gate.

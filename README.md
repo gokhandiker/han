@@ -2,10 +2,11 @@
 
 *Han* is the Turkish word for a caravanserai: a roadside inn where travellers, traders and craftsmen worked under one roof. Han is a Claude Code plugin that gives you one steady workspace for building AI tools and plugins: an idea is defined, approved, built in waves by parallel agents and independently reviewed.
 
-Han 0.5 is a small **core** plus **methods** and **modules**:
+Han 0.6 is a small **core** plus **methods** and **modules**:
 - The **core** owns the registry of projects and roots, the phases (`define` → `building` → `done`, plus `parked` and `dropped`), the gates, the build flow, the policies and the session hook. It knows no document format.
 - A **method** decides how a project is *defined*: the interview, the documents, the human approvals. Two methods ship built in: `spec` (the default: brief, spec, plan and tasks, or brief and tasks in its fast lane) and `quick` (one scope file with a goal, acceptance items and tasks). You can add your own method as a module.
 - **Modules** fill other slots of the flow, such as compiling and verifying on a platform.
+- **Memory and places** (0.6) follow you across folders: register the places Claude is opened in, keep lessons in one local store in the data home (common, personal, work, per place), and every session starts with an index of what applies there. Han never writes into a place's folder. See [docs/memory.md](docs/memory.md).
 
 Han is deliberately small. It ships with no knowledge of any other plugin; you register the ones you want and Han proposes them at the right stage.
 
@@ -77,6 +78,9 @@ Choose at creation: `/han:idea` lists the methods and recommends the default (`d
 | `/han:spec [project]` | Follow the method's define guide (for `spec`: spec, plan, tasks and their approval) |
 | `/han:build [project] [T-ids]` | Build open tasks in waves, test, review, commit |
 | `/han:status` | All projects, phases, stages, cycles and next steps |
+| `/han:yer [add\|list\|here]` | Register places (folders Claude is opened in) with their domain and routes; show the current place |
+| `/han:bilgi <question>\|add\|review` | Ask, add and check Han memory notes |
+| `/han:hasat` | Harvest Claude Code's auto-memory into Han memory, one approved decision at a time |
 | `/han:config` | Language, default method, roots, policies, built-in modules, detaching a project |
 | `/han:plugins [list\|add\|remove]` | Register other plugins Han may propose |
 | `/han:modules [list\|add\|remove\|check\|disable\|enable]` | Register modules, switch built-ins off and on |
@@ -204,6 +208,10 @@ python3 -m unittest discover -s tools
 python3 -m unittest discover -s modules/spec/tests
 python3 -m unittest discover -s modules/quick/tests
 ```
+
+## Migrating from Han 0.5
+
+Nothing to do. Memory and places are new and off until used: `places.json` and `memory/` appear in the data home when you register a place or add a note, and the session hook adds an index line block only when there is something to show. Add company and system terms to `memory/work-terms.txt` before writing common notes.
 
 ## Migrating from Han 0.4
 

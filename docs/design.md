@@ -2,7 +2,7 @@
 
 Han (a Turkish caravanserai-workshop where many crafts work under one roof) is a Claude Code plugin that gives one steady workspace for building AI tools and plugins. Han (0.3 and later) is a **method-agnostic core** plus **method modules**: the core keeps the registry, the phases, the policies and the build flow; how a project is *defined* (interview, documents, approvals) belongs to a method module in the `define` slot. Han ships two: `spec` (brief, spec, plan, tasks; the default) and `quick` (one scope file). Everything except the name is in English. Documents Han writes for a project and chat summaries use the language in settings (`en` default, `tr` optional).
 
-This file is the contract all parts follow. If code and this file disagree, fix one of them in the same change. The define contract (what a method module must provide) is [define.md](define.md); the build-slot module contract is [modules.md](modules.md); the documents of the built-in methods are described by their own guides under `modules/<name>/guides/`.
+This file is the contract all parts follow. If code and this file disagree, fix one of them in the same change. The define contract (what a method module must provide) is [define.md](define.md); the build-slot module contract is [modules.md](modules.md); places, memory, the session index, the rules file and harvest are in [memory.md](memory.md); the documents of the built-in methods are described by their own guides under `modules/<name>/guides/`.
 
 ## Principles
 
@@ -12,6 +12,7 @@ This file is the contract all parts follow. If code and this file disagree, fix 
 - **Deterministic checks around the model.** Project creation, registry, gates, reports and hook context are done by Python (≥ 3.10, stdlib only); the model interviews, writes and judges.
 - **Generic plugin slots.** Han ships with no knowledge of any other plugin. The user registers plugins in `plugins.json`; Han proposes them at the right stage and asks before running one.
 - **Personal and work are separated by policy.** Every project belongs to a root with a kind (`personal` or `work`). Work projects never get public remotes and never get AI attribution in commits.
+- **Memory follows the user, not the project.** Notes live in the data home (a local git repository), never in a project or place folder; the session index shows the common notes and the notes of the place's own domain only. See [memory.md](memory.md).
 - **The repository holds no personal data.** Paths, roots and registered plugins live only in the data home.
 
 ## Layout
@@ -26,10 +27,13 @@ han/                                   (this repository)
   skills/config/SKILL.md               /han:config
   skills/plugins/SKILL.md              /han:plugins
   skills/modules/SKILL.md              /han:modules
+  skills/yer/SKILL.md                  /han:yer     places (0.6)
+  skills/bilgi/SKILL.md                /han:bilgi   memory: ask, add, review (0.6)
+  skills/hasat/SKILL.md                /han:hasat   harvest auto-memory (0.6)
   agents/builder.md                    han:builder
   agents/reviewer.md                   han:reviewer
-  hooks/hooks.json                     SessionStart → han.py context
-  tools/han.py, tools/test_han.py, tools/fixtures/
+  hooks/hooks.json                     SessionStart → han.py context (project line, plugins, memory index)
+  tools/han.py, tools/han_memory.py, tools/test_han.py, tools/test_memory.py, tools/fixtures/
   modules/spec/                        built-in method: han-module.json, tools/method.py, guides/, templates/, tests/
   modules/quick/                       built-in method: same shape
   templates/en/, templates/tr/         core project files only: CLAUDE.md, README.md, claude-block.md (adopt)
@@ -38,6 +42,7 @@ han/                                   (this repository)
 
 ~/.han/                                (data home; override with HAN_HOME)
   config.json  plugins.json  modules.json  projects.json
+  places.json  memory/                 0.6: places and memory, a local git repo; see memory.md
 
 <root>/<project>/                      (a project Han manages)
   CLAUDE.md  README.md  .gitignore     written by the core; CLAUDE.md lists the method's documents
@@ -156,7 +161,10 @@ JSON on stdout for every command except `context`; errors to stderr. Exit 1 on v
 | `platforms --project N [--set p1,p2]` | Detect (or set) the project's platforms. |
 | `module add\|discover\|list\|remove\|check\|select\|prefer\|run\|disable\|enable …` | Module registry, selection and runs; see [modules.md](modules.md) and [define.md](define.md). |
 | `contract validate --contract NAME/v1 --file FILE` | Validate a contract file (build slots and define contracts). |
-| `context [--cwd PATH]` | For the SessionStart hook: plain text ≤ 2,000 characters, one line for the project (name, kind, method, lane, phase, stage, status line, next text) and the registered plugins filtered to its kind. Never runs a module, never fails the session. |
+| `context [--cwd PATH]` | For the SessionStart hook: plain text. Up to 2,000 characters for the project line (name, kind, method, lane, phase, stage, status line, next text) and the registered plugins filtered to its kind, then the memory index (place line, common, domain and project notes), 8,000 characters in all. Never runs a module, never fails the session. |
+| `place add\|set\|list\|match\|remove …` | Places: the folders Claude is opened in (domain, remotes, routes); see [memory.md](memory.md). |
+| `memory add\|show\|move\|trust\|lint\|index\|search\|where\|context\|rules build …` | The memory store, search, the session index and the generated rules file; see [memory.md](memory.md). |
+| `harvest scan\|apply\|restore\|source …` | Read auto-memory, propose promotions, apply approved ones with backups; see [memory.md](memory.md). |
 | `policy --project N` | The effective policy for the project's kind. |
 
 ## Adoption and cycles

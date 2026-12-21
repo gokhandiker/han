@@ -14,6 +14,11 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import han_memory  # noqa: E402
+
+han_memory.H = sys.modules[__name__]
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES_DIR = REPO_ROOT / "templates"
 DEFAULTS_DIR = REPO_ROOT / "defaults"
@@ -2913,9 +2918,20 @@ def build_context(cwd):
     return text[:CONTEXT_LIMIT]
 
 
+def full_context(cwd):
+    """The session context: the project and plugin lines (at most CONTEXT_LIMIT) plus the memory index, 8,000 in all."""
+    text = build_context(cwd)
+    try:
+        extra = han_memory.memory_context(cwd, han_memory.CONTEXT_BUDGET - len(text) - 1)
+    except BaseException as e:
+        print(f"han context: memory: {e}", file=sys.stderr)
+        extra = ""
+    return "\n".join(x for x in (text, extra) if x)
+
+
 def cmd_context(args):
     try:
-        text = build_context(args.cwd or os.getcwd())
+        text = full_context(args.cwd or os.getcwd())
         if text:
             print(text)
     except BaseException as e:
@@ -3047,6 +3063,7 @@ def build_parser():
     po = sub.add_parser("policy")
     po.add_argument("--project", required=True)
     po.set_defaults(fn=cmd_policy)
+    han_memory.add_parsers(sub)
     return ap
 
 

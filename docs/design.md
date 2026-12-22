@@ -7,6 +7,7 @@ This file is the contract all parts follow. If code and this file disagree, fix 
 ## Principles
 
 - **Core knows no method.** `tools/han.py` has no document names, no requirement or task formats, no approval rules: it asks the project's method module (`report`, `gate`, `update`) and mirrors the answer. A test greps the core for method vocabulary.
+- **Talk first.** A session is a conversation until the user asks for something else; Han never turns an idea into a project unasked. The intent guide says so at every session start and names no third-party command: those come from the user's routes.
 - **Light flow, human gates.** The method decides where the human approvals are; the core only refuses to move on without a passing gate.
 - **Living documents.** Every build round keeps the method's documents true to the code, through the method (`define update`). Tests and the independent review are the real guard; documents must not drift.
 - **Deterministic checks around the model.** Project creation, registry, gates, reports and hook context are done by Python (≥ 3.10, stdlib only); the model interviews, writes and judges.
@@ -32,7 +33,7 @@ han/                                   (this repository)
   skills/hasat/SKILL.md                /han:hasat   harvest auto-memory (0.6)
   agents/builder.md                    han:builder
   agents/reviewer.md                   han:reviewer
-  hooks/hooks.json                     SessionStart → han.py context (project line, plugins, memory index)
+  hooks/hooks.json                     SessionStart → han.py context (project line, plugins, intent guide, memory index)
   tools/han.py, tools/han_memory.py, tools/test_han.py, tools/test_memory.py, tools/fixtures/
   modules/spec/                        built-in method: han-module.json, tools/method.py, guides/, templates/, tests/
   modules/quick/                       built-in method: same shape
@@ -63,6 +64,8 @@ Skills, agents and hooks call the tool as `python3 "${CLAUDE_PLUGIN_ROOT}/tools/
   "parallel_devices": false,
   "default_method": "spec",
   "disabled_modules": [],
+  "intent_guide": true,
+  "routes": {},
   "workspaces_dir": null,
   "roots": [
     {"id": "personal", "path": "~/projects/personal", "kind": "personal", "description": "Personal projects"},
@@ -79,6 +82,7 @@ Skills, agents and hooks call the tool as `python3 "${CLAUDE_PLUGIN_ROOT}/tools/
 - `default_method`: the method `new` uses without `--method`; must be a registered, enabled method (`config set default_method NAME` checks).
 - `disabled_modules`: built-in modules switched off with `module disable`; a disabled method cannot be chosen for new projects, and a project using it is refused with a hint until it is enabled.
 - `workspaces_dir`: where adopted projects keep their documents when adopted with outside documents (default `<data home>/workspaces`; `config set workspaces_dir ABSOLUTE_PATH`). Each project gets `<workspaces_dir>/<name>/`.
+- `intent_guide`: `false` leaves the intent guide out of the session context. `routes`: default routes, job → one line of at most 200 characters (`config set routes.<job> TEXT`, `null` removes), shown in every folder for jobs the matched place has no route of its own for.
 - `roots`: where projects are created. `id` matches `^[a-z0-9][a-z0-9-]*$`; `path` may start with `~`; `kind` is `personal` | `work`. The defaults are placeholders; `/han:config` asks for real roots on first use.
 - `policies.<kind>.git_email`: when set, `new` writes it as the repo-local `user.email`. `ai_attribution`: when false, commits made by the build flow carry no AI co-author or "generated with" lines.
 
@@ -143,7 +147,7 @@ JSON on stdout for every command except `context`; errors to stderr. Exit 1 on v
 | Command | Behaviour |
 |---|---|
 | `init` | Create data home; copy `defaults/config.json` and `defaults/plugins.json` if missing; create `projects.json` and `modules.json` as `[]`. Idempotent. |
-| `config get [key]` / `config set <key> <value>` | `language`, `parallel_devices`, `default_method`, and `policies.<kind>.<field>` (dotted). |
+| `config get [key]` / `config set <key> <value>` | `language`, `parallel_devices`, `default_method`, `intent_guide`, `routes.<job>`, and `policies.<kind>.<field>` (dotted). |
 | `root add --id ID --path PATH --kind personal\|work [--description TEXT]` / `root remove --id ID` / `root list` | Manage roots; `add` expands `~`, normalises the path, rejects a path that exists but is not a directory, requires the parent to exist. |
 | `new --name N --root R [--method M] [--lane L] [--language en\|tr]` | Refuse if the name exists or the folder is non-empty. Create the folder, `git init -b main`, set `user.email` per policy, run the method's `scaffold`, write the core `CLAUDE.md`, `README.md` and `.gitignore`, detect platforms, register the project. Prints the entry plus `docs_dir`, `docs` (from the method's report) and absolute `guides`. |
 | `adopt --path DIR --name N [--root R \| --kind K] [--method M] [--lane L] [--language X] [--git-init] [--docs outside\|inside]` | Adopt an existing folder in place (see Adoption and cycles). Prints the entry plus `docs_dir`, `docs` (the report's documents), `docs_mode`, `guides`, `warnings` and what was touched. |
@@ -161,7 +165,7 @@ JSON on stdout for every command except `context`; errors to stderr. Exit 1 on v
 | `platforms --project N [--set p1,p2]` | Detect (or set) the project's platforms. |
 | `module add\|discover\|list\|remove\|check\|select\|prefer\|run\|disable\|enable …` | Module registry, selection and runs; see [modules.md](modules.md) and [define.md](define.md). |
 | `contract validate --contract NAME/v1 --file FILE` | Validate a contract file (build slots and define contracts). |
-| `context [--cwd PATH]` | For the SessionStart hook: plain text. Up to 2,000 characters for the project line (name, kind, method, lane, phase, stage, status line, next text) and the registered plugins filtered to its kind, then the memory index (place line, common, domain and project notes), 8,000 characters in all. Never runs a module, never fails the session. |
+| `context [--cwd PATH]` | For the SessionStart hook: plain text. Up to 2,000 characters for the project line (name, kind, method, lane, phase, stage, status line, next text) and the registered plugins filtered to its kind, then the intent guide with the default routes (unless `intent_guide` is false), then the memory index (place line, common, domain and project notes), 8,000 characters in all. Never runs a module, never fails the session. |
 | `place add\|set\|list\|match\|remove …` | Places: the folders Claude is opened in (domain, remotes, routes); see [memory.md](memory.md). |
 | `memory add\|show\|move\|trust\|lint\|index\|search\|where\|context\|rules build …` | The memory store, search, the session index and the generated rules file; see [memory.md](memory.md). |
 | `harvest scan\|apply\|restore\|source …` | Read auto-memory, propose promotions, apply approved ones with backups; see [memory.md](memory.md). |

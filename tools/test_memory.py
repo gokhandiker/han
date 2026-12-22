@@ -329,9 +329,10 @@ class Context(Base):
         text = self.ctx(self.folder(self.tmp, "nowhere"))
         self.assertIn("common one", text)
         self.assertNotIn("personal one", text)
-        self.assertNotIn("Han place", text)
+        self.assertNotIn("Han place:", text)
 
     def test_nothing_without_notes_or_place(self):
+        self.ok("config", "set", "intent_guide", "false")
         self.assertEqual(self.run_cli("memory", "context", "--cwd", str(self.tmp))[1], "")
 
     def test_budget_trims_common_first_then_domain_then_project(self):
@@ -380,6 +381,7 @@ class Context(Base):
         self.assertNotIn("first wording", text)
 
     def test_superseded_notes_are_left_out(self):
+        self.ok("config", "set", "intent_guide", "false")
         self.add("old one", "stale")
         p = self.home / "memory" / "common" / "old-one.md"
         p.write_text(p.read_text().replace("trust: user", "trust: user\nsuperseded_by: new-one"))

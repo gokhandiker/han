@@ -2,6 +2,8 @@
   "language": "en",
   "parallel_devices": false,
   "default_method": "spec",
+  "intent_guide": true,
+  "routes": {},
   "roots": [
     {"id": "personal", "path": "~/projects/personal", "kind": "personal", "description": "Personal projects"},
     {"id": "work", "path": "~/projects/work", "kind": "work", "description": "Work projects"}

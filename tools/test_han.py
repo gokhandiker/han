@@ -1148,6 +1148,7 @@ class Context(Base):
 
     def test_nothing_prints_nothing(self):
         self.init_with_roots()
+        self.ok("config", "set", "intent_guide", "false")
         self.assertEqual(self.ctx(), "")
 
     def test_no_data_home_prints_nothing_exit_0(self):
@@ -1182,7 +1183,7 @@ class Context(Base):
         self.add_plugin("alpha")
         out = self.ctx()
         self.assertIn("- /alpha:run — build — use when u; avoid when a; kinds personal,work; cost low", out)
-        self.assertNotIn("Han project", out)
+        self.assertNotIn("Han project:", out)
 
     def test_kind_filtering_inside_project(self):
         proj = self.make_project(kind="work")
@@ -1195,6 +1196,7 @@ class Context(Base):
 
     def test_truncation(self):
         self.init_with_roots()
+        self.ok("config", "set", "intent_guide", "false")
         for i in range(40):
             self.add_plugin(f"plug{i:02d}", use_when="x" * 150, avoid_when="y" * 100)
         out = self.ctx()
@@ -1203,6 +1205,7 @@ class Context(Base):
 
     def test_broken_config_exit_0(self):
         self.init_with_roots()
+        self.ok("config", "set", "intent_guide", "false")
         (self.home / "projects.json").write_text("{not json")
         (self.home / "plugins.json").write_text("{not json")
         code, out, err = self.run_han("context", "--cwd", str(self.tmp))
@@ -1216,6 +1219,86 @@ class Context(Base):
         code, out, _ = self.run_han("context", "--cwd", str(self.tmp))
         self.assertEqual(code, 0)
         self.assertIn("/alpha:run", out)
+
+
+class IntentGuide(Base):
+    HEAD = "Han: how to work in this session."
+
+    def ctx(self, cwd=None):
+        code, o, _ = self.run_han("context", "--cwd", str(cwd or self.tmp))
+        self.assertEqual(code, 0)
+        return o
+
+    def test_shown_in_an_unknown_folder_and_can_be_switched_off(self):
+        self.init_with_roots()
+        out = self.ctx()
+        self.assertTrue(out.startswith(self.HEAD), out)
+        self.assertNotIn("Default routes", out)
+        self.ok("config", "set", "intent_guide", "false")
+        self.assertEqual(self.ctx(), "")
+        self.assertEqual(self.run_han("config", "set", "intent_guide", "maybe")[0], 1)
+
+    def test_shown_with_a_config_from_an_older_version(self):
+        self.init_with_roots()
+        f = self.home / "config.json"
+        cfg = json.loads(f.read_text())
+        cfg.pop("intent_guide", None)
+        cfg.pop("routes", None)
+        f.write_text(json.dumps(cfg))
+        self.assertIn(self.HEAD, self.ctx())
+        self.ok("config", "set", "routes.research", "/x:explore")
+        self.assertIn("Default routes: research → /x:explore", self.ctx())
+
+    def test_comes_after_the_project_line(self):
+        out = self.ctx(self.make_project())
+        self.assertTrue(out.startswith("Han project: demo"), out)
+        self.assertIn(self.HEAD, out)
+
+    def test_place_route_wins_over_the_default(self):
+        self.init_with_roots()
+        self.ok("config", "set", "routes.research", "/x:explore")
+        self.ok("config", "set", "routes.learn", "/x:learn")
+        place = self.tmp / "place"
+        place.mkdir()
+        self.ok("place", "add", "--id", "pl", "--path", str(place), "--domain", "work", "--route", "research=/y:dig")
+        out = self.ctx(place)
+        self.assertIn("Default routes: learn → /x:learn", out)
+        self.assertIn("research → /y:dig", out)
+        self.assertNotIn("/x:explore", out)
+        self.assertIn("/x:explore", self.ctx())
+
+    def test_routes_are_validated_and_removed_with_null(self):
+        self.init_with_roots()
+        for key, value in (("routes.Bad Job", "x"), ("routes.ok", " "), ("routes.ok", "x" * 201), ("routes", "x")):
+            self.assertNotEqual(self.run_han("config", "set", key, value)[0], 0, (key, value[:10]))
+        self.ok("config", "set", "routes.research", "/x:explore")
+        self.ok("config", "set", "routes.research", "null")
+        self.assertEqual(self.ok("config", "get", "routes"), {})
+
+    def test_survives_broken_places_and_routes(self):
+        self.init_with_roots()
+        self.ok("config", "set", "routes.research", "/x:explore")
+        (self.home / "places.json").write_text("{not json")
+        self.assertIn("/x:explore", self.ctx())
+        f = self.home / "config.json"
+        f.write_text(json.dumps({**json.loads(f.read_text()), "routes": ["bad"]}))
+        self.assertIn(self.HEAD, self.ctx())
+
+    def test_total_stays_within_the_budget(self):
+        self.init_with_roots()
+        for i in range(30):
+            self.ok("config", "set", f"routes.job{i:02d}", "z" * 200)
+        notes = self.home / "memory" / "common"
+        notes.mkdir(parents=True)
+        for i in range(120):
+            (notes / f"n{i:03d}.md").write_text(f"---\nname: note {i}\ndescription: {'d' * 150}\ntype: fact\nscope: common\n"
+                                                f"domain: common\ntrust: user\n---\n\nbody\n")
+        out = self.ctx()
+        self.assertIn("more notes not shown", out)
+        self.assertLessEqual(len(out.rstrip("\n")), 8000)
+
+    def test_guide_names_only_han_commands(self):
+        self.assertEqual(set(re.findall(r"/([a-z-]+):", han.INTENT_GUIDE)), {"han"})
 
 
 class Fixes(Base):
@@ -1270,6 +1353,7 @@ class Fixes(Base):
         code, out, err = self.run_han("context", "--cwd", str(self.tmp))
         self.assertEqual((code, out, err), (0, "", ""))
         self.init_with_roots()
+        self.ok("config", "set", "intent_guide", "false")
         (self.home / "plugins.json").unlink()
         (self.home / "projects.json").unlink()
         code, out, err = self.run_han("context", "--cwd", str(self.tmp))

@@ -133,6 +133,8 @@ def load_config():
     cfg.setdefault("parallel_devices", False)
     cfg.setdefault("default_method", DEFAULT_METHOD)
     cfg.setdefault("disabled_modules", [])
+    cfg.setdefault("intent_guide", True)
+    cfg.setdefault("routes", {})
     return cfg
 
 
@@ -274,6 +276,18 @@ def cmd_config(args):
         if args.value.lower() not in ("true", "false"):
             raise Fail("parallel_devices must be true or false")
         cfg["parallel_devices"] = args.value.lower() == "true"
+    elif parts == ["intent_guide"]:
+        if args.value.lower() not in ("true", "false"):
+            raise Fail("intent_guide must be true or false")
+        cfg["intent_guide"] = args.value.lower() == "true"
+    elif len(parts) == 2 and parts[0] == "routes":
+        if not isinstance(cfg["routes"], dict):
+            raise Fail("routes in config.json must be an object", 2)
+        if args.value == "null":
+            cfg["routes"].pop(parts[1], None)
+        else:
+            job, text = han_memory.parse_route(f"{parts[1]}={args.value}")
+            cfg["routes"][job] = text
     elif parts == ["workspaces_dir"]:
         path = Path(args.value).expanduser()
         if not path.is_absolute() or "\n" in args.value:
@@ -287,7 +301,7 @@ def cmd_config(args):
     elif len(parts) == 3 and parts[0] == "policies" and parts[1] in KINDS and parts[2] in POLICY_FIELDS:
         cfg.setdefault("policies", {}).setdefault(parts[1], {})[parts[2]] = parse_policy_value(parts[2], args.value)
     else:
-        raise Fail(f"cannot set {args.key!r}; settable: language, parallel_devices, default_method, workspaces_dir, policies.<personal|work>.<{'|'.join(POLICY_FIELDS)}> (use `root` for roots)")
+        raise Fail(f"cannot set {args.key!r}; settable: language, parallel_devices, default_method, intent_guide, routes.<job>, workspaces_dir, policies.<personal|work>.<{'|'.join(POLICY_FIELDS)}> (use `root` for roots)")
     write_json(data_home() / "config.json", cfg)
     out({"ok": True, "key": args.key})
     return 0
@@ -2918,9 +2932,45 @@ def build_context(cwd):
     return text[:CONTEXT_LIMIT]
 
 
+INTENT_GUIDE = """\
+Han: how to work in this session. Read the intent from the user's message; show no menu and do not ask for a mode. It can change with any message.
+- Talk (the default: ideas, brainstorming, questions): think along, challenge, compare options, recommend. Create no project, document or file.
+- Research or learn: answer a quick question directly; for a real investigation use the matching route (such as `research` or `learn`).
+- Task in existing code: use the `task` route when there is one, otherwise just do the work. It does not need a Han project.
+- Project: run /han:idea only when the user clearly asks to start or build a project; an idea alone is talk. In a Han project, follow its next step when the user asks to continue it.
+Routes are the user's own choice of command per job, on the `Han place` line or listed as defaults here. Use one only when the request clearly is that job, and say which in one line.
+When a talk reaches something worth keeping, offer once, in one line, to save it as a note (/han:bilgi add) or to turn it into a project (/han:idea). Do neither unasked."""
+
+
+def intent_context(cwd):
+    """How to work in this session, plus the default routes for jobs the place has no route of its own for.
+    Empty without a config or when `intent_guide` is false."""
+    try:
+        cfg = load_config()
+    except Missing:
+        return ""
+    if cfg["intent_guide"] is False:
+        return ""
+    routes = cfg["routes"] if isinstance(cfg["routes"], dict) else {}
+    own = {}
+    try:
+        own = (han_memory.match_place(cwd, cfg=cfg)["place"] or {}).get("routes") or {}
+    except Exception as e:
+        print(f"han context: places: {e}", file=sys.stderr)
+    shown = "; ".join(f"{clip(str(j), 40)} → {clip(str(t), 120)}" for j, t in sorted(routes.items()) if j not in own)
+    return INTENT_GUIDE + (f"\nDefault routes: {clip(shown, 600)}" if shown else "")
+
+
 def full_context(cwd):
-    """The session context: the project and plugin lines (at most CONTEXT_LIMIT) plus the memory index, 8,000 in all."""
+    """The session context: the project and plugin lines (at most CONTEXT_LIMIT), the intent guide and the memory
+    index, 8,000 in all."""
     text = build_context(cwd)
+    try:
+        guide = intent_context(cwd)
+    except Exception as e:
+        print(f"han context: intent guide: {e}", file=sys.stderr)
+        guide = ""
+    text = "\n".join(x for x in (text, guide) if x)
     try:
         extra = han_memory.memory_context(cwd, han_memory.CONTEXT_BUDGET - len(text) - 1)
     except BaseException as e:

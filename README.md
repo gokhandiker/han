@@ -2,11 +2,13 @@
 
 *Han* is the Turkish word for a caravanserai: a roadside inn where travellers, traders and craftsmen worked under one roof. Han is a Claude Code plugin that gives you one steady workspace for building AI tools and plugins: an idea is defined, approved, built in waves by parallel agents and independently reviewed.
 
-Han 0.6 is a small **core** plus **methods** and **modules**:
+Han 0.7 is a small **core** plus **methods** and **modules**:
 - The **core** owns the registry of projects and roots, the phases (`define` → `building` → `done`, plus `parked` and `dropped`), the gates, the build flow, the policies and the session hook. It knows no document format.
 - A **method** decides how a project is *defined*: the interview, the documents, the human approvals. Two methods ship built in: `spec` (the default: brief, spec, plan and tasks, or brief and tasks in its fast lane) and `quick` (one scope file with a goal, acceptance items and tasks). You can add your own method as a module.
 - **Modules** fill other slots of the flow, such as compiling and verifying on a platform.
 - **Memory and places** (0.6) follow you across folders: register the places Claude is opened in, keep lessons in one local store in the data home (common, personal, work, per place), and every session starts with an index of what applies there. Han never writes into a place's folder. See [docs/memory.md](docs/memory.md).
+
+- **Intent** (0.7): a session is not always a project. Han starts every session as a conversation and only moves to research, a task or a project when that is what you ask for. See [How a session starts](#how-a-session-starts).
 
 Han is deliberately small. It ships with no knowledge of any other plugin; you register the ones you want and Han proposes them at the right stage.
 
@@ -23,6 +25,26 @@ For a local checkout, use the folder path instead of `gokhandiker/han`. Requires
 
 1. `/han:config` — set the language, your project roots (one for personal projects, one for work projects) and, if you like, the default method.
 2. `/han:idea "a rough idea"` — Han helps you choose a method, creates the project and follows the method's guide: interview, first documents, first approval.
+
+## How a session starts
+
+The session hook gives Claude a short guide, in every folder. There is no menu and no mode to pick; Claude reads the intent from what you write:
+
+| You want to | What happens |
+|---|---|
+| Talk: ideas, brainstorming, questions (default) | A conversation. No project, document or file is created. |
+| Research or learn | Your `research` or `learn` route is used for a real investigation; quick questions are just answered. |
+| Do a task in existing code | Your `task` route is used if there is one. No Han project is needed. |
+| Build a project | `/han:idea`, only when you clearly ask. It starts from what the conversation already settled. |
+
+When a talk reaches something worth keeping, Claude offers once to save it as a note or turn it into a project.
+
+A **route** is your own choice of command for a kind of job. Set defaults for every folder, and override them per place with `/han:yer`:
+
+```
+han.py config set routes.research '/example:explore'     (null removes it)
+han.py config set intent_guide false                     (switches the guide off)
+```
 
 ## The flow
 
@@ -155,6 +177,8 @@ A marketplace can offer Han modules as ordinary plugins. The convention is one l
 
 - `language`: `en` or `tr`.
 - `default_method`: the method `/han:idea` recommends and `new` uses by default (`spec` out of the box).
+- `intent_guide`: `true` by default; the session-start guide above.
+- `routes`: default routes (job → text) for every folder; a place's own route for the same job wins.
 - `parallel_devices`: `false` by default; `true` runs module steps for several platforms in parallel.
 - `roots`: folders where projects are created, each with a kind (`personal` or `work`).
 - `policies.<kind>`: `public_remote_allowed`, `ai_attribution`, `git_email`.
